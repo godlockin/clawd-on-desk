@@ -27,6 +27,7 @@ class FakeArea {
 function createHarness({ isMac = false, sendState = {} } = {}) {
   const apiCalls = [];
   const apiHandlers = {};
+  const windowListeners = new Map();
   const area = new FakeArea();
 
   const fakeDocument = {
@@ -57,7 +58,7 @@ function createHarness({ isMac = false, sendState = {} } = {}) {
         onThemeConfig: (cb) => { apiHandlers.themeConfig = cb; },
         dragLock: (v) => apiCalls.push(["dragLock", v]),
         dragMove: () => apiCalls.push(["dragMove"]),
-        dragEnd: () => apiCalls.push(["dragEnd"]),
+        dragEnd: (intentional) => apiCalls.push(["dragEnd", intentional]),
         showContextMenu: () => apiCalls.push(["showContextMenu"]),
         focusTerminal: () => apiCalls.push(["focusTerminal"]),
         exitMiniMode: () => apiCalls.push(["exitMiniMode"]),
@@ -75,7 +76,7 @@ function createHarness({ isMac = false, sendState = {} } = {}) {
         dropPaths: (paths) => apiCalls.push(["dropPaths", paths]),
         onDropAccepted: (cb) => { apiHandlers.dropAccepted = cb; },
       },
-      addEventListener: () => {},
+      addEventListener: (event, cb) => { windowListeners.set(event, cb); },
     },
     setTimeout: (cb, ms) => {
       const t = { id: ++timerId, cb, ms, cleared: false };
@@ -120,7 +121,7 @@ function createHarness({ isMac = false, sendState = {} } = {}) {
     return true;
   }
 
-  return { apiCalls, apiHandlers, pointerdown, pointermove, pointerup, fireTimer, timers, area, context };
+  return { apiCalls, apiHandlers, pointerdown, pointermove, pointerup, fireTimer, timers, area, context, windowListeners };
 }
 
 describe("hit-renderer input layer", () => {
@@ -454,4 +455,100 @@ describe("hit-renderer stranded drag release", () => {
     h.pointermove({ clientX: 140, clientY: 140, buttons: 0 });
     assert.deepStrictEqual(h.apiCalls.filter((c) => c[0] === "dragLock"), []);
   });
+});
+
+describe("hit-renderer context menu during drag (#1260)", () => {
+  function contextmenu(h) {
+    h.context.document._dispatch("contextmenu", { preventDefault() {} });
+  }
+
+  it("ends an active drag through the normal stop path BEFORE showing the menu", () => {
+    const h = createHarness();
+    h.pointerdown({});
+    h.pointermove({ clientX: 120, clientY: 120, buttons: 1 });
+    contextmenu(h);
+
+    const names = h.apiCalls.map((c) => c[0]);
+    const menuAt = names.indexOf("showContextMenu");
+    assert.ok(menuAt >= 0, "the context menu request must still go out");
+    assert.ok(
+      menuAt > names.lastIndexOf("dragLock") && menuAt > names.lastIndexOf("dragEnd"),
+      "release + drag end must precede the menu request",
+    );
+    assert.deepStrictEqual(
+      h.apiCalls.filter((c) => c[0] === "dragLock").map((c) => c[1]),
+      [true, false],
+    );
+    assert.strictEqual(names.filter((n) => n === "dragEnd").length, 1);
+
+    // The menu's modal loop may additionally swallow everything; the gesture
+    // state is already clean, so no later stray event may double-report.
+    h.pointermove({ clientX: 140, clientY: 140, buttons: 0 });
+    h.pointerup({ clientX: 140 });
+    assert.deepStrictEqual(
+      h.apiCalls.filter((c) => c[0] === "dragLock").map((c) => c[1]),
+      [true, false],
+      "the strand must not reappear after the menu",
+    );
+    assert.strictEqual(
+      h.apiCalls.filter((c) => c[0] === "dragEnd").length,
+      1,
+      "drag end must not be reported twice",
+    );
+  });
+
+  it("releases a held-still grab on right-click without inventing a drag end", () => {
+    const h = createHarness();
+    h.pointerdown({});
+    contextmenu(h);
+
+    assert.deepStrictEqual(
+      h.apiCalls.filter((c) => c[0] === "dragLock").map((c) => c[1]),
+      [true, false],
+    );
+    const names = h.apiCalls.map((c) => c[0]);
+    assert.ok(!names.includes("dragEnd"), "no movement means no drag end");
+    assert.ok(names.includes("showContextMenu"));
+  });
+
+  it("plain right-click without a drag shows the menu with no lock traffic", () => {
+    const h = createHarness();
+    contextmenu(h);
+    assert.deepStrictEqual(h.apiCalls, [["showContextMenu"]]);
+  });
+});
+
+// With gravity on, an intentional release throws the pet with the drag speed,
+// so only the pointerup may mark the drag end intentional.
+describe("hit-renderer drag end: intentional release vs interruption", () => {
+  const dragEnds = (h) => h.apiCalls.filter((c) => c[0] === "dragEnd").map((c) => c[1]);
+  function movedDrag() {
+    const h = createHarness();
+    h.pointerdown({});
+    h.pointermove({ clientX: 160, clientY: 120, buttons: 1 });
+    return h;
+  }
+
+  it("a pointerup marks the drag end intentional", () => {
+    const h = movedDrag();
+    h.pointerup({ clientX: 160 });
+    assert.deepStrictEqual(dragEnds(h), [true]);
+  });
+
+  const interruptions = {
+    "the context menu": (h) => h.context.document._dispatch("contextmenu", { preventDefault() {} }),
+    "a window blur": (h) => h.windowListeners.get("blur")({ type: "blur" }),
+    "lost pointer capture": (h) => h.area.listeners.get("lostpointercapture")({}),
+    "a pointer cancel": (h) => h.area.listeners.get("pointercancel")({}),
+    "a move with no button (swallowed pointerup)": (h) => h.pointermove({ clientX: 170, clientY: 120, buttons: 0 }),
+    "a force-drag-release from main": (h) => h.apiHandlers.forceDragRelease(),
+  };
+  for (const [name, interrupt] of Object.entries(interruptions)) {
+    it(`${name} ends the drag unmarked, and a later pointerup does not mark it`, () => {
+      const h = movedDrag();
+      interrupt(h);
+      h.pointerup({ clientX: 170 });
+      assert.deepStrictEqual(dragEnds(h), [false]);
+    });
+  }
 });
