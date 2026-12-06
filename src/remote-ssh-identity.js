@@ -151,6 +151,23 @@ function readInstallationIdentity({ recordPath, safeStorage, fsImpl = fs }) {
   };
 }
 
+// True when any profile carries state that only a deploy, an isolated runtime
+// or an identity rotation writes, i.e. something remote may already be bound to
+// this installation's identity. A freshly added profile has none of these:
+// remoteSsh.add strips them along with the other trusted fields and deploy
+// metadata.
+function hasPersistedRemoteAuthority(profiles) {
+  return Array.isArray(profiles) && profiles.some((profile) => profile && (
+    typeof profile.routingNonce === "string"
+    || typeof profile.previousNonce === "string"
+    || !!profile.identityTxn
+    || profile.isolatedActive === true
+    || !!profile.isolatedRuntime
+    || (Array.isArray(profile.managedDeployTargets) && profile.managedDeployTargets.length > 0)
+    || (Number.isFinite(profile.lastDeployedAt) && profile.lastDeployedAt > 0)
+  ));
+}
+
 function loadOrCreateInstallationIdentity({
   userDataDir,
   expectedInstallId,
@@ -205,6 +222,7 @@ function createIdentityTxn(profile, {
   randomBytes = crypto.randomBytes,
   now = Date.now,
   previousNonceTtlMs = DEFAULT_PREVIOUS_NONCE_TTL_MS,
+  remotePlatform,
 } = {}) {
   if (!profile || typeof profile !== "object") throw new TypeError("profile is required");
   if (profile.identityTxn && profile.identityTxn.phase !== "committed") {
@@ -214,6 +232,7 @@ function createIdentityTxn(profile, {
   const toNonce = randomBytes(16).toString("hex");
   if (!isValidRoutingNonce(toNonce)) throw new Error("random source did not return a 128-bit nonce");
   const raw = {
+    ...(remotePlatform !== undefined ? { remotePlatform } : {}),
     runtimeKey: profile.runtimeKey,
     layoutVersion: profile.layoutVersion || REMOTE_LAYOUT_VERSION,
     phase: "rotating",
@@ -262,6 +281,8 @@ function abortIdentityTxnToEmergencyNonce(profile, {
     ...profile,
     isolatedActive: false,
     identityTxn: {
+      // Revocation is local only. Bind the replacement transaction to the
+      // platform discovered by the next deployment, not the retired target.
       runtimeKey: profile.runtimeKey,
       layoutVersion: profile.layoutVersion || REMOTE_LAYOUT_VERSION,
       phase: "rotating",
@@ -424,6 +445,7 @@ module.exports = {
   atomicWriteRecord,
   mintInstallationIdentity,
   readInstallationIdentity,
+  hasPersistedRemoteAuthority,
   loadOrCreateInstallationIdentity,
   createIdentityTxn,
   mintRoutingNonce,
