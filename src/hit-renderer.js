@@ -114,14 +114,17 @@ document.addEventListener("pointermove", (e) => {
   }
 });
 
-function stopDrag() {
+// Only the pointerup is an intentional release, which may throw the pet when
+// gravity is on; the context menu, lost capture or focus and the other paths
+// here interrupt the drag, and the pet just drops.
+function stopDrag(intentional = false) {
   if (!isDragging) return;
   clearQueuedDragMove();
   isDragging = false;
   window.hitAPI.dragLock(false);
   area.classList.remove("dragging");
   if (didDrag) {
-    window.hitAPI.dragEnd();
+    window.hitAPI.dragEnd(intentional === true);
   }
   // A state-change cancel can arrive after pointer movement and clear the
   // input window's local reaction flag. The render window may already have
@@ -133,7 +136,7 @@ function stopDrag() {
 document.addEventListener("pointerup", (e) => {
   if (e.button !== 0) return;
   const wasDrag = didDrag;
-  stopDrag();
+  stopDrag(true);
   if (wasDrag) return;
 
   // macOS Ctrl-click is the system right-click gesture. Let the OS / our
@@ -158,7 +161,7 @@ document.addEventListener("pointerup", (e) => {
 
 area.addEventListener("pointercancel", () => stopDrag());
 area.addEventListener("lostpointercapture", () => { if (isDragging) stopDrag(); });
-window.addEventListener("blur", stopDrag);
+window.addEventListener("blur", () => stopDrag());
 
 // Main released the lock because a user-invoked recovery ran (bring to
 // primary display / send to display / hide show). If this renderer is alive
@@ -331,7 +334,18 @@ if (!isMac) {
 }
 
 // --- Right-click context menu ---
+// #1260: a menu popped mid-drag runs a modal loop that takes the OS mouse
+// capture and swallows the closing pointerup, and while dragLocked is held
+// syncHitWin() keeps the input window at its pre-drag rect. After the menu
+// closes no pointer event reaches this renderer again (capture is gone and
+// the cursor sits over the pet's new position, off the stale input rect), so
+// the buttons=0 move self-heal can never fire and the drag strand is
+// permanent — pet frozen in the drag pose, input window stranded at the old
+// rect, right-click falling through to whatever is underneath. Ending the
+// drag through the normal stop path BEFORE the menu opens leaves nothing to
+// strand regardless of what the menu loop swallows.
 document.addEventListener("contextmenu", (e) => {
   e.preventDefault();
+  if (isDragging) stopDrag();
   window.hitAPI.showContextMenu();
 });
