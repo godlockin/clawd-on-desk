@@ -20,6 +20,8 @@ class FakeIpcMain {
   removeListener(channel, listener) {
     if (this.listeners.get(channel) === listener) this.listeners.delete(channel);
   }
+  handle(channel, handler) { this.listeners.set(channel, handler); }
+  removeHandler(channel) { this.listeners.delete(channel); }
 
   send(channel, ...args) {
     const listener = this.listeners.get(channel);
@@ -73,6 +75,12 @@ function createHarness(overrides = {}) {
     setAccessoryMirror: overrides.setAccessoryMirror
       || ((value) => calls.push(["setAccessoryMirror", value])),
     syncImeEditingPetDodge: () => calls.push(["syncImeEditingPetDodge"]),
+    startGravityFall: overrides.startGravityFall,
+    beginGravityDrag: overrides.beginGravityDrag,
+    recordGravityDragSample: overrides.recordGravityDragSample,
+    endGravityPress: overrides.endGravityPress,
+    isGravityFalling: overrides.isGravityFalling,
+    setGravityFallEndHandler: overrides.setGravityFallEndHandler,
     isMiniMode: () => state.miniMode,
     checkMiniModeSnap: overrides.checkMiniModeSnap
       ? () => overrides.checkMiniModeSnap({ calls, state })
@@ -284,6 +292,129 @@ test("pet interaction IPC preserves drag lock lifecycle", () => {
     // is in flight — releasing the lock must re-run the sync.
     ["syncImeEditingPetDodge"],
   ]);
+});
+
+test("gravity: the press catches a falling pet and its release lets a clicked pet fall again", () => {
+  const harness = createHarness({
+    beginGravityDrag: () => harness.calls.push(["beginGravityDrag"]),
+    endGravityPress: () => harness.calls.push(["endGravityPress"]),
+  });
+  const { ipcMain, calls } = harness;
+
+  // A click: drag-lock(true) then drag-lock(false), with no drag-end.
+  ipcMain.send("drag-lock", true);
+  ipcMain.send("drag-lock", false);
+
+  const names = calls.map((c) => c[0]);
+  assert.deepStrictEqual(names.filter((n) => n.includes("Gravity")), ["beginGravityDrag", "endGravityPress"]);
+  // The release runs after the lock is down, so the new fall is not caught at once.
+  const unlock = calls.findIndex((c) => c[0] === "setDragLocked" && c[1] === false);
+  assert.ok(unlock >= 0 && names.indexOf("endGravityPress") > unlock);
+});
+
+test("gravity: every drag move records a throw sample after moving the window", () => {
+  const harness = createHarness({
+    recordGravityDragSample: () => harness.calls.push(["recordGravityDragSample"]),
+  });
+  const { ipcMain, calls } = harness;
+
+  ipcMain.send("drag-move");
+  ipcMain.send("drag-move");
+
+  assert.deepStrictEqual(calls.map((c) => c[0]), [
+    "moveWindowForDrag",
+    "recordGravityDragSample",
+    "moveWindowForDrag",
+    "recordGravityDragSample",
+  ]);
+});
+
+for (const landed of [true, false]) {
+  test(`gravity: forwards the held end-drag-reaction once when the fall ${landed ? "lands" : "is interrupted"}`, () => {
+    let falling = true;
+    let finishGravityFall;
+    const { ipcMain, calls } = createHarness({
+      isGravityFalling: () => falling,
+      setGravityFallEndHandler: (handler) => { finishGravityFall = handler; },
+    });
+    const forwarded = () => calls.filter(([name]) => name === "sendToRenderer");
+    const endReaction = ["sendToRenderer", "end-drag-reaction"];
+
+    ipcMain.send("end-drag-reaction");
+    ipcMain.send("end-drag-reaction");
+    assert.deepStrictEqual(forwarded(), []);
+
+    falling = false;
+    finishGravityFall(landed, landed ? { intensity: 0 } : null);
+    assert.deepStrictEqual(forwarded(), [endReaction]);
+    finishGravityFall(false, null);
+    assert.deepStrictEqual(forwarded(), [endReaction]);
+
+    ipcMain.send("end-drag-reaction");
+    assert.deepStrictEqual(forwarded(), [endReaction, endReaction]);
+  });
+}
+
+test("gravity: the first press after a squashed landing ends the squash in the renderer", () => {
+  let finishGravityFall;
+  const { ipcMain, calls } = createHarness({
+    setGravityFallEndHandler: (handler) => { finishGravityFall = handler; },
+  });
+  const sent = () => calls.filter(([name]) => name === "sendToRenderer").map(([, channel]) => channel);
+  const press = () => {
+    ipcMain.send("drag-lock", true);
+    ipcMain.send("drag-lock", false);
+  };
+
+  press();
+  assert.deepStrictEqual(sent(), [], "no landing: nothing to end");
+
+  finishGravityFall(true, { intensity: 0 });
+  finishGravityFall(false, null);
+  press();
+  assert.deepStrictEqual(sent(), [], "too soft to squash, or caught mid-air: nothing to end");
+
+  finishGravityFall(true, { intensity: 0.6 });
+  press();
+  press();
+  assert.deepStrictEqual(sent(), ["gravity-landed", "gravity-squash-end"], "once, on the next press");
+});
+
+test("gravity: drag-end starts one fall with the registered end handler after refreshing the idle visual", () => {
+  let finishGravityFall;
+  const harness = createHarness({
+    refreshIdleVisualAfterDrag: () => harness.calls.push(["refreshIdleVisualAfterDrag"]),
+    startGravityFall: (handler) => harness.calls.push(["startGravityFall", handler]),
+    setGravityFallEndHandler: (handler) => { finishGravityFall = handler; },
+  });
+  const { ipcMain, calls, state } = harness;
+  const startedFalls = () => calls.filter(([name]) => name === "startGravityFall");
+
+  ipcMain.send("drag-end");
+
+  assert.strictEqual(typeof finishGravityFall, "function");
+  assert.deepStrictEqual(startedFalls(), [["startGravityFall", finishGravityFall]]);
+  const refresh = calls.findIndex(([name]) => name === "refreshIdleVisualAfterDrag");
+  const start = calls.findIndex(([name]) => name === "startGravityFall");
+  assert.ok(refresh >= 0 && refresh < start);
+
+  state.miniMode = true;
+  ipcMain.send("drag-end");
+  assert.deepStrictEqual(startedFalls(), [["startGravityFall", finishGravityFall]]);
+});
+
+test("gravity: only a drag-end marked intentional lets the fall measure a throw", () => {
+  const intents = [];
+  const { ipcMain } = createHarness({
+    startGravityFall: (_handler, intentional) => intents.push(intentional),
+  });
+
+  ipcMain.send("drag-end", true);
+  ipcMain.send("drag-end", false);
+  ipcMain.send("drag-end");
+  ipcMain.send("drag-end", "true");
+
+  assert.deepStrictEqual(intents, [true, false, false, false]);
 });
 
 test("pet interaction IPC requires the roam cancel dependency", () => {
