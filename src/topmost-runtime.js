@@ -3,6 +3,7 @@
 const {
   applyStationaryCollectionBehavior: defaultApplyStationaryCollectionBehavior,
   deDelegateWindowFromStationarySpace: defaultDeDelegateWindowFromStationarySpace,
+  COMPANION_STATIONARY_LEVEL,
 } = require("./mac-window");
 const { animateWindowOpacity } = require("./window-opacity-transition");
 
@@ -100,19 +101,32 @@ function createTopmostRuntime(options = {}) {
   // of merely fading. Restore is applyStationaryCollectionBehavior (idempotent).
   const deDelegateWindowFromStationarySpace = options.deDelegateWindowFromStationarySpace
     || defaultDeDelegateWindowFromStationarySpace;
+  // Companion pets that are shown and not destroyed yet, each as
+  // { win, getBodyRect, setDodgeFallback }. They get the same private Space
+  // as the main pet and step back for text-input bubbles the same way, but
+  // keep their own state so the main pet's dodge stays paired.
+  const getCompanionPetWindows = options.getCompanionPetWindows || (() => []);
   const keepOutOfTaskbar = options.keepOutOfTaskbar || (() => {});
-  // Windows-only: when a fullscreen app/game owns the foreground, the watchdog
-  // and always-on-top guard stand down so we stop clawing the pet back over it
-  // every tick (#538). Defaults to "never fullscreen" so non-Windows and any
-  // FFI-load failure keep the original always-reassert behavior.
+  // #1275: master always-on-top preference for the pet body (render + hit
+  // windows). When false, every path that would put the pet back into the
+  // topmost band stands down and the two windows are demoted to the normal
+  // band instead: other windows can cover the pet. On macOS main.js supplies
+  // the launch value because private-Space membership cannot be undone.
+  // Floating surfaces keep their own topmost behavior. Defaults to true so
+  // the desktop-pet contract is unchanged when main.js doesn't wire the pref.
+  const getAlwaysOnTop = options.getAlwaysOnTop != null
+    ? defaultGetter(options.getAlwaysOnTop)
+    : () => true;
+  // #538: Windows watchdog/guard stand down under a foreground fullscreen
+  // app so each tick does not claw the pet back over it. #1275 shares this
+  // probe with Mac auto-hide; the default false keeps native failures inert.
   const isForegroundFullscreen = options.isForegroundFullscreen || (() => false);
   // Windows-only (#562): when the user opts into fullscreen-overlay mode the pet
   // floats ON TOP of a foreground fullscreen app instead of standing down. The
   // topmost watchdog/guard keep re-asserting (pet stays visible + draggable over
   // e.g. a borderless game); only the focus-stealing activation still stands
   // down so a click can't yank the game's foreground. Defaults off → the
-  // original #538 stand-down. Off Windows isForegroundFullscreen is always false
-  // so this is moot.
+  // original #538 stand-down. Only Windows topmost paths read this gate.
   const getFullscreenOverlay = options.getFullscreenOverlay || (() => false);
   // Companion metadata for the boolean-compatible probe above. A reliable
   // non-fullscreen observation still carries the foreground HWND identity,
@@ -123,14 +137,11 @@ function createTopmostRuntime(options = {}) {
   // true = still live, false = definitely dead, null = unavailable/error.
   // Only a definite false may clear the episode; failures preserve behavior.
   const isFullscreenWindowAlive = options.isFullscreenWindowAlive || (() => null);
-  // Windows-only (#935): opt-in auto-hide — when a fullscreen app owns the
-  // foreground, hide the pet entirely instead of floating over (overlay) or
-  // standing down below (#538). Rides the 1s focusable poll, which already
-  // tracks the fullscreen state at the cadence hiding needs. The writer is
-  // pet-window-runtime's setFullscreenAutoHidden (a separate visibility layer
-  // stacked on the user's manual hide); defaults keep everything inert when
-  // main.js doesn't wire the pref, and off Windows isForegroundFullscreen is
-  // constant false.
+  // #935/#1275: Windows and macOS auto-hide rides the 1s focusable poll.
+  // main.js also enables it for a non-topmost Mac pet, which can otherwise
+  // remain above native fullscreen apps. The writer is pet-window-runtime's
+  // setFullscreenAutoHidden, stacked on the user's manual hide. Defaults keep
+  // this inert when main.js doesn't wire the pref.
   const getFullscreenAutoHide = options.getFullscreenAutoHide || (() => false);
   const setFullscreenAutoHidden = options.setFullscreenAutoHidden
     || (() => ({ applied: false, deferred: false, changed: false }));
@@ -187,9 +198,49 @@ function createTopmostRuntime(options = {}) {
   // applyHitInputState() is now the single writer with the single cache, so
   // there is nothing left for a second cache to disagree with.
   let imeEditingFadeCancel = null;
+  // Per companion window: { fallback } while it is stepped back behind a
+  // text-input bubble. A WeakMap lets destroyed windows go without cleanup;
+  // readers still check that the window is alive.
+  const companionDodges = new WeakMap();
+
+  // #1275: demote the pet body to the normal window band. Render first, hit
+  // second — later demotions insert at the top of the normal band, so the hit
+  // layer stays above the render layer. The isAlwaysOnTop() guard keeps this
+  // idempotent: repeated watchdog ticks must not emit redundant native writes
+  // (each level change would fire a spurious always-on-top-changed event).
+  function demotePetTopmost() {
+    const win = getWin();
+    const hitWin = getHitWin();
+    if (isLiveWindow(win) && typeof win.isAlwaysOnTop === "function" && win.isAlwaysOnTop()) {
+      win.setAlwaysOnTop(false);
+    }
+    if (isLiveWindow(hitWin) && typeof hitWin.isAlwaysOnTop === "function" && hitWin.isAlwaysOnTop()) {
+      hitWin.setAlwaysOnTop(false);
+    }
+  }
+
+  // #1275: with topmost off both Windows pet windows share the normal band.
+  // Activation or showInactive raises only one, separating the body from its
+  // input surface; the invisible input can then cover another app. Raise the
+  // render window first and input second to keep the pair together.
+  function raisePetWindows() {
+    if (!isWin || getAlwaysOnTop()) return;
+    const win = getWin();
+    const hitWin = getHitWin();
+    if (isLiveWindow(win)) win.moveTop();
+    if (isLiveWindow(hitWin)) hitWin.moveTop();
+  }
 
   function reassertWinTopmost(fullscreenObservation) {
     if (!isWin) return;
+    // #1275: the user's explicit "not always on top" wins over everything,
+    // fullscreen observations included — a demoted pet must never be clawed
+    // back into the topmost band by drag nudge paths, HWND recovery or the
+    // manual-show restore, all of which funnel through here.
+    if (!getAlwaysOnTop()) {
+      demotePetTopmost();
+      return;
+    }
     // A fullscreen foreground app owns the screen — stand down so the pet/hit
     // windows don't claw their topmost band back over it. This is the same
     // #538 stand-down the watchdog and always-on-top guard already apply, but
@@ -241,18 +292,48 @@ function createTopmostRuntime(options = {}) {
     if (isLiveWindow(hitWin)) applyStationaryCollectionBehavior(hitWin);
   }
 
+  function applyElectronCrossSpace(win) {
+    const options = { visibleOnFullScreen: true };
+    if (!getShowDock()) options.skipTransformProcessType = true;
+    win.setVisibleOnAllWorkspaces(true, options);
+  }
+
+  // Topmost, then the native private Space at the given level; Electron's own
+  // cross-Space visibility stands in when the native path is unavailable.
+  function applyStationaryTopmost(win, level) {
+    win.setAlwaysOnTop(true, MAC_TOPMOST_LEVEL);
+    // Text-input bubbles stay cross-space visible via Electron only — the
+    // native stationary path (applyStationaryCollectionBehavior) delegates the
+    // window into a SkyLight private space that occludes the OS IME candidate
+    // window, so it's skipped here (permission.js __clawdMacTextInputBubble).
+    if (win.__clawdMacTextInputBubble) {
+      applyElectronCrossSpace(win);
+      return;
+    }
+    if (!applyStationaryCollectionBehavior(win, level)) {
+      applyElectronCrossSpace(win);
+      // First try the native flicker-free path. If Electron's fallback is
+      // needed, retry native behavior because Electron can reset collection
+      // behavior while changing cross-space visibility.
+      applyStationaryCollectionBehavior(win, level);
+    }
+  }
+
   function reapplyMacVisibility() {
     if (!isMac) return;
-    const applyElectronCrossSpace = (win) => {
-      const options = { visibleOnFullScreen: true };
-      if (!getShowDock()) options.skipTransformProcessType = true;
-      win.setVisibleOnAllWorkspaces(true, options);
-    };
     const apply = (win) => {
       if (!isLiveWindow(win)) return;
       const deferUntil = Number(win.__clawdMacDeferredVisibilityUntil) || 0;
       if (deferUntil > Date.now()) return;
       if (deferUntil) delete win.__clawdMacDeferredVisibilityUntil;
+      // #1275: the launch value keeps a non-topmost pet out of the private
+      // Space. Skip Electron's process transform so this write cannot reveal
+      // the Dock icon; fullscreen visibility is handled by auto-hide.
+      if (!getAlwaysOnTop() && isPetWindow(win)) {
+        win.setAlwaysOnTop(false);
+        win.setVisibleOnAllWorkspaces(true, { skipTransformProcessType: true });
+        return;
+      }
       // While a text field inside a bubble is focused it must drop out of
       // always-on-top so the OS IME candidate window can surface (permission.js
       // handleImeEditing sets __clawdMacImeEditing). This branch is the single
@@ -275,24 +356,17 @@ function createTopmostRuntime(options = {}) {
         deDelegateWindowFromStationarySpace(win, 0);
         return;
       }
-      win.setAlwaysOnTop(true, MAC_TOPMOST_LEVEL);
-      // Text-input bubbles stay cross-space visible via Electron only — the
-      // native stationary path (applyStationaryCollectionBehavior) delegates the
-      // window into a SkyLight private space that occludes the OS IME candidate
-      // window, so it's skipped here (permission.js __clawdMacTextInputBubble).
-      if (win.__clawdMacTextInputBubble) {
-        applyElectronCrossSpace(win);
-        return;
-      }
-      if (!applyStationaryCollectionBehavior(win)) {
-        applyElectronCrossSpace(win);
-        // First try the native flicker-free path. If Electron's fallback is
-        // needed, retry native behavior because Electron can reset collection
-        // behavior while changing cross-space visibility.
-        applyStationaryCollectionBehavior(win);
-      }
+      applyStationaryTopmost(win);
     };
 
+    // Companion pets are written first, the main pet and the panels after them:
+    // whatever the order inside one level or Space, the main pet and the panels
+    // are the later writes.
+    const companions = getCompanionPetWindows() || [];
+    if (companions.length) {
+      const bubbleRects = visibleTextInputBubbleRects();
+      for (const companion of companions) applyCompanion(companion, bubbleRects);
+    }
     apply(getWin());
     apply(getHitWin());
     for (const bubble of getPermissionPresentationWindows()) {
@@ -303,6 +377,28 @@ function createTopmostRuntime(options = {}) {
     apply(getQuotaRingWindow());
     apply(getContextMenuOwner());
     syncImeEditingPetDodge();
+  }
+
+  // Bounds of every text-input bubble that is on screen right now. A bubble
+  // whose state cannot be read is skipped: this runs before the main pet is
+  // written, and one bad bubble must not cut the whole replay short.
+  function visibleTextInputBubbleRects() {
+    const rects = [];
+    for (const perm of getPendingPermissions() || []) {
+      let bubbleRect = null;
+      try {
+        const bubble = perm && perm.bubble;
+        if (
+          !isLiveWindow(bubble)
+          || !bubble.__clawdMacTextInputBubble
+          || (typeof bubble.isVisible === "function" && !bubble.isVisible())
+        ) continue;
+        if (typeof bubble.getBounds !== "function") continue;
+        bubbleRect = bubble.getBounds();
+      } catch { bubbleRect = null; }
+      if (bubbleRect) rects.push(bubbleRect);
+    }
+    return rects;
   }
 
   // #640 Phase 2: the dodge triggers on the pet OVERLAPPING a text-input bubble
@@ -318,27 +414,93 @@ function createTopmostRuntime(options = {}) {
   // bubbles too.) Permission (options-only) bubbles get the same private-space
   // treatment as the pet, so they coexist in one level band and are unaffected.
   function petOverlapsTextInputBubble() {
+    const bubbleRects = visibleTextInputBubbleRects();
+    if (!bubbleRects.length) return false;
+    const petBounds = getPetWindowBounds();
     let petRect = null;
-    let petRectComputed = false;
-    for (const perm of getPendingPermissions() || []) {
-      const bubble = perm && perm.bubble;
-      if (
-        !isLiveWindow(bubble)
-        || !bubble.__clawdMacTextInputBubble
-        || (typeof bubble.isVisible === "function" && !bubble.isVisible())
-      ) continue;
-      if (typeof bubble.getBounds !== "function") continue;
-      if (!petRectComputed) {
-        const petBounds = getPetWindowBounds();
-        try { petRect = getHitRectScreen(petBounds); } catch { petRect = null; }
-        if (!petRect) petRect = petBounds;
-        petRectComputed = true;
+    try { petRect = getHitRectScreen(petBounds); } catch { petRect = null; }
+    if (!petRect) petRect = petBounds;
+    return bubbleRects.some((bubbleRect) => rectsIntersect(petRect, bubbleRect));
+  }
+
+  // A companion overlaps when its body rectangle meets any visible text-input
+  // bubble. Without a visual yet there is no body to compare, so it counts as
+  // not overlapping.
+  function companionOverlapsBubbles(companion, bubbleRects) {
+    if (!bubbleRects.length) return false;
+    let bodyRect = null;
+    try { bodyRect = companion.getBodyRect(); } catch { bodyRect = null; }
+    return !!bodyRect && bubbleRects.some((bubbleRect) => rectsIntersect(bodyRect, bubbleRect));
+  }
+
+  function clearCompanionDodge(companion) {
+    const dodge = companionDodges.get(companion.win);
+    if (!dodge) return;
+    // The record stays until the fade is really off, so a failed call is retried.
+    if (dodge.fallback) companion.setDodgeFallback(false);
+    companionDodges.delete(companion.win);
+  }
+
+  // Writes one companion's window to the state its current overlap calls for,
+  // so a replay never lifts a dodging companion before lowering it again.
+  function applyCompanion(companion, bubbleRects) {
+    try {
+      const win = companion && companion.win;
+      if (!isLiveWindow(win)) return;
+      if (!getAlwaysOnTop()) {
+        clearCompanionDodge(companion);
+        win.setAlwaysOnTop(false);
+        win.setVisibleOnAllWorkspaces(true, { skipTransformProcessType: true });
+        return;
       }
-      let bubbleRect = null;
-      try { bubbleRect = bubble.getBounds(); } catch { bubbleRect = null; }
-      if (rectsIntersect(petRect, bubbleRect)) return true;
+      const dodge = companionDodges.get(win);
+      if (companionOverlapsBubbles(companion, bubbleRects)) {
+        // The window stays in the private Space: pin it to its own level again
+        // instead of de-delegating a second time.
+        if (dodge && dodge.fallback) {
+          applyStationaryTopmost(win, COMPANION_STATIONARY_LEVEL);
+          return;
+        }
+        // A failed de-delegation leaves the window in the private Space, where
+        // its level alone cannot put it behind the bubble: fade and let clicks
+        // through instead, the same fallback the main pet uses.
+        const fallback = !deDelegateWindowFromStationarySpace(win, 0);
+        if (fallback) companion.setDodgeFallback(true);
+        // Recorded before the level is pinned below, so the fade is still
+        // withdrawn later even if pinning fails.
+        companionDodges.set(win, { fallback });
+        // A failed transaction restores level 1500, level with the main pet,
+        // so the window is pinned to its own level again while it stays behind.
+        if (fallback) applyStationaryTopmost(win, COMPANION_STATIONARY_LEVEL);
+        return;
+      }
+      if (dodge) clearCompanionDodge(companion);
+      applyStationaryTopmost(win, COMPANION_STATIONARY_LEVEL);
+    } catch (err) {
+      console.warn("Clawd: could not update a companion pet's window level:", err.message);
     }
-    return false;
+  }
+
+  // Companion pets only, for a change in their position, size or body: each
+  // one is rewritten only when its overlap state changed.
+  function syncCompanionDodges() {
+    if (!isMac) return;
+    const companions = (getCompanionPetWindows() || []).filter((companion) => isLiveWindow(companion && companion.win));
+    const bubbleRects = visibleTextInputBubbleRects();
+    if (!bubbleRects.length && !companions.some((companion) => companionDodges.has(companion.win))) return;
+    for (const companion of companions) {
+      const overlaps = getAlwaysOnTop() && companionOverlapsBubbles(companion, bubbleRects);
+      if (overlaps === companionDodges.has(companion.win)) continue;
+      applyCompanion(companion, bubbleRects);
+    }
+  }
+
+  // A companion that was just shown gets its level right away instead of
+  // waiting for the next full replay.
+  function refreshCompanionPet(win) {
+    if (!isMac) return;
+    const companion = (getCompanionPetWindows() || []).find((item) => item && item.win === win);
+    if (companion) applyCompanion(companion, visibleTextInputBubbleRects());
   }
 
   function fadePetWindow(targetOpacity) {
@@ -380,6 +542,12 @@ function createTopmostRuntime(options = {}) {
   // faded value rather than snapping the pet opaque over the input box.
   function syncImeEditingPetDodge() {
     if (!isMac) return;
+    // #1275: the Mac launch value is fixed; a non-topmost pet never needs
+    // a dodge whose restore would delegate it back above ordinary windows.
+    if (!getAlwaysOnTop()) return;
+    // Companion pets step back on their own here, before the drag lock below:
+    // a bubble can appear or move under one while the main pet is dragged.
+    syncCompanionDodges();
     const overlap = petOverlapsTextInputBubble();
     if (overlap !== imeEditingPetDodge) {
       imeEditingPetDodge = overlap;
@@ -492,6 +660,14 @@ function createTopmostRuntime(options = {}) {
       if (isOnTop || !isLiveWindow(winToGuard)) return;
       const renderWin = getWin();
       const hitLayerWin = getHitWin();
+      // #1275: with the master always-on-top pref off, the pet body is ALLOWED
+      // to lose topmost (other windows legitimately cover it) — no re-top, no
+      // nudge, no HWND recovery. Floating surfaces guarded by the same handler
+      // keep fighting their own topmost loss.
+      if (
+        (winToGuard === renderWin || winToGuard === hitLayerWin)
+        && !getAlwaysOnTop()
+      ) return;
       // A fullscreen app legitimately took topmost — don't fight back (no
       // re-top, no 1px nudge, no HWND recovery). The 5s watchdog restores the
       // pet within a cycle once the user leaves fullscreen (#538).
@@ -531,35 +707,51 @@ function createTopmostRuntime(options = {}) {
     });
   }
 
-  function reassertWindowAndTaskbar(win, { skipTopmost = false } = {}) {
+  // #1275: topmost intent for one maintenance pass. "assert" re-tops into
+  // the Windows topmost level, "skip" leaves the level alone (fullscreen
+  // stand-down), "demote" actively pulls the window down to the normal band
+  // (master always-on-top pref off). Taskbar avoidance runs in every mode —
+  // it is a non-focus-stealing maintenance op.
+  function reassertWindowAndTaskbar(win, { topmost = "assert" } = {}) {
     if (!isLiveWindow(win)) return;
-    // When a fullscreen app is foreground we skip the topmost re-assert (the
-    // part that interrupts the fullscreen app) but still keep the pet out of
-    // the taskbar, which is a non-focus-stealing maintenance op.
-    if (!skipTopmost) win.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+    if (topmost === "assert") {
+      win.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+    } else if (topmost === "demote") {
+      if (typeof win.isAlwaysOnTop === "function" && win.isAlwaysOnTop()) {
+        win.setAlwaysOnTop(false);
+      }
+    }
     keepOutOfTaskbar(win);
   }
 
   function startTopmostWatchdog() {
     if (!isWin || topmostWatchdog) return;
     topmostWatchdog = setIntervalFn(() => {
-      // Only the pet + hit windows stand down under a fullscreen foreground.
-      // Permission bubbles / HUD below are deliberate interruptions the user
-      // must act on, so they keep re-asserting even over a fullscreen app.
+      // The pet + hit windows normally stand down under fullscreen. Capture
+      // overlays also hold the update bubble, HUD and quota ring in place;
+      // permission bubbles remain deliberate interruptions the user must act on.
       // #562: stand down topmost over a fullscreen foreground app UNLESS the
       // user opted into overlay mode (then keep floating on top). The hit
       // window's activation is handled separately on the faster focusable poll
       // (startFocusablePoll) — float-on-top (topmost, here) and don't-steal-
       // focus (focusable, there) are independent decisions (#562).
+      // #1275: with the master always-on-top pref off the pet body is
+      // demoted to the normal band every tick instead — the pref wins over
+      // the fullscreen decision; a demoted pet cannot claw anything back.
       const fsForeground = isForegroundFullscreen();
-      const skipTopmost = shouldStandDownForFullscreen(fsForeground);
-      reassertWindowAndTaskbar(getWin(), { skipTopmost });
-      reassertWindowAndTaskbar(getHitWin(), { skipTopmost });
+      const standDownForFullscreen = shouldStandDownForFullscreen(fsForeground);
+      const petTopmostMode = !getAlwaysOnTop()
+        ? "demote"
+        : (standDownForFullscreen ? "skip" : "assert");
+      const floatingTopmostMode = isScreenCaptureOverlayForeground() ? "skip" : "assert";
+      reassertWindowAndTaskbar(getWin(), { topmost: petTopmostMode });
+      reassertWindowAndTaskbar(getHitWin(), { topmost: petTopmostMode });
 
       // #525: periodic cloak self-heal. Skipped while standing down for a
       // fullscreen app — recovery calls showInactive()/setAlwaysOnTop, exactly
-      // the interference stand-down exists to avoid (§8.3).
-      if (!skipTopmost) recoverCloakedPet();
+      // the interference stand-down exists to avoid (§8.3). Its reassert tail
+      // honors the master pref on its own.
+      if (!standDownForFullscreen) recoverCloakedPet();
 
       for (const bubble of getPermissionPresentationWindows()) {
         if (isLiveWindow(bubble) && bubble.isVisible()) {
@@ -569,17 +761,17 @@ function createTopmostRuntime(options = {}) {
 
       const updateBubbleWin = getUpdateBubbleWindow();
       if (isLiveWindow(updateBubbleWin) && updateBubbleWin.isVisible()) {
-        reassertWindowAndTaskbar(updateBubbleWin);
+        reassertWindowAndTaskbar(updateBubbleWin, { topmost: floatingTopmostMode });
       }
 
       const sessionHudWin = getSessionHudWindow();
       if (isLiveWindow(sessionHudWin) && sessionHudWin.isVisible()) {
-        reassertWindowAndTaskbar(sessionHudWin);
+        reassertWindowAndTaskbar(sessionHudWin, { topmost: floatingTopmostMode });
       }
 
       const quotaRingWin = getQuotaRingWindow();
       if (isLiveWindow(quotaRingWin) && quotaRingWin.isVisible()) {
-        reassertWindowAndTaskbar(quotaRingWin);
+        reassertWindowAndTaskbar(quotaRingWin, { topmost: floatingTopmostMode });
       }
 
       const contextMenuOwner = getContextMenuOwner();
@@ -671,13 +863,23 @@ function createTopmostRuntime(options = {}) {
       || (hasWindowIdentity && fsOverrideBoundTo === fullscreenId);
   }
 
+  function isScreenCaptureOverlayForeground() {
+    const observation = getForegroundFullscreenObservation();
+    return !!observation && observation.captureOverlay === true;
+  }
+
   // A manual Show while auto-hide is enabled is an explicit request to keep
   // the pet visible over this fullscreen episode. Even when the older overlay
   // preference is off, that visible pet must stay in the topmost band; otherwise
   // the state says "shown" while an exclusive fullscreen window covers it.
   function shouldStandDownForFullscreen(fullscreenObservation) {
-    return !!fullscreenObservation
-      && !getFullscreenOverlay()
+    if (!fullscreenObservation) return false;
+    // #1282: capture overlays are already topmost and open above the pet; only
+    // our periodic reassertion raises it over them. Stop raising rather than
+    // demoting, which scrambles z-order (see prefs.js). #562's overlay behavior
+    // for fullscreen games without their own topmost window stays unchanged.
+    if (isScreenCaptureOverlayForeground()) return true;
+    return !getFullscreenOverlay()
       && !isFullscreenAutoHideOverrideActive(fullscreenObservation);
   }
 
@@ -704,7 +906,7 @@ function createTopmostRuntime(options = {}) {
   }
 
   function syncFullscreenAutoHide(fullscreenObservation) {
-    if (!isWin) return;
+    if (!isWin && !isMac) return;
     const fullscreenId = fullscreenObservation || null;
     const hasWindowIdentity = typeof fullscreenId === "string" && fullscreenId.length > 0;
     const autoHideEnabled = !!getFullscreenAutoHide();
@@ -764,6 +966,9 @@ function createTopmostRuntime(options = {}) {
   }
 
   function syncFocusablePollTick() {
+    // #1275: default Mac settings need no native probe or window writes.
+    // Keep polling a hidden pet so disabling auto-hide can still restore it.
+    if (isMac && !isWin && !getFullscreenAutoHide() && !isFullscreenAutoHidden()) return;
     // One native observation per tick keeps focusability and visibility on the
     // same foreground snapshot during rapid Alt-Tab/tray transitions.
     const fullscreenObservation = isForegroundFullscreen();
@@ -772,7 +977,7 @@ function createTopmostRuntime(options = {}) {
   }
 
   function startFocusablePoll() {
-    if (!isWin || focusablePoll) return;
+    if ((!isWin && !isMac) || focusablePoll) return;
     // Sync once up front: if Clawd starts (or this re-arms) while a fullscreen
     // game is already foreground, drop the hit window's activation immediately
     // rather than leaving it activatable for up to one poll interval (the hit
@@ -787,6 +992,24 @@ function createTopmostRuntime(options = {}) {
     if (focusablePoll) {
       clearIntervalFn(focusablePoll);
       focusablePoll = null;
+    }
+  }
+
+  // #1275: Windows and Linux apply immediately. On macOS a pet that entered
+  // the private Space cannot return to all ordinary Spaces without a restart.
+  function applyPetAlwaysOnTopPreference() {
+    if (isMac) return;
+    if (isWin) {
+      reassertWinTopmost();
+      return;
+    }
+    const wantTopmost = !!getAlwaysOnTop();
+    for (const win of [getWin(), getHitWin()]) {
+      if (!isLiveWindow(win) || typeof win.setAlwaysOnTop !== "function") continue;
+      if (typeof win.isAlwaysOnTop === "function") {
+        if (win.isAlwaysOnTop() === wantTopmost) continue;
+      }
+      win.setAlwaysOnTop(wantTopmost);
     }
   }
 
@@ -807,8 +1030,11 @@ function createTopmostRuntime(options = {}) {
 
   return {
     reassertWinTopmost,
+    raisePetWindows,
     reapplyMacVisibility,
     syncImeEditingPetDodge,
+    syncCompanionDodges,
+    refreshCompanionPet,
     getPetTargetOpacity,
     isNearWorkAreaEdge,
     scheduleHwndRecovery,
@@ -819,6 +1045,7 @@ function createTopmostRuntime(options = {}) {
     stopFocusablePoll,
     noteFullscreenAutoHideOverride,
     clearFullscreenAutoHideOverride,
+    applyPetAlwaysOnTopPreference,
     cleanup,
   };
 }
