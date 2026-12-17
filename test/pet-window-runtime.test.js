@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const createPetWindowRuntime = require("../src/pet-window-runtime");
+const { registerPetInteractionIpc } = require("../src/pet-interaction-ipc");
 
 const SRC_DIR = path.join(__dirname, "..", "src");
 
@@ -35,6 +36,7 @@ function makeWindow(bounds = { x: 10, y: 20, width: 100, height: 100 }) {
     setAlwaysOnTop: (...args) => calls.push(["setAlwaysOnTop", ...args]),
     setVisibleOnAllWorkspaces: (...args) => calls.push(["setVisibleOnAllWorkspaces", ...args]),
     setFocusable: (value) => calls.push(["setFocusable", value]),
+    setOpacity: (value) => calls.push(["setOpacity", value]),
     showInactive: () => calls.push(["showInactive"]),
     hide: () => calls.push(["hide"]),
     loadFile: (file) => calls.push(["loadFile", file]),
@@ -150,11 +152,12 @@ function createRuntime(overrides = {}) {
     getCurrentSvg: () => "idle.svg",
     getCurrentHitBox: () => overrides.hitBox || null,
     getMiniMode: () => overrides.miniMode || false,
-    getMiniTransitioning: () => overrides.miniTransitioning || false,
+    getMiniTransitioning: () => typeof overrides.miniTransitioning === "function"
+      ? overrides.miniTransitioning() : (overrides.miniTransitioning || false),
     getMiniContainedSeam: () => overrides.miniContainedSeam || null,
     getMiniPeekOffset: () => 0,
     getCurrentPixelSize: () => overrides.currentPixelSize || { width: 100, height: 100 },
-    getEffectiveCurrentPixelSize: () => overrides.effectivePixelSize || { width: 100, height: 100 },
+    getEffectiveCurrentPixelSize: overrides.getEffectiveCurrentPixelSize || (() => overrides.effectivePixelSize || { width: 100, height: 100 }),
     getAllowEdgePinning: () => overrides.allowEdgePinning || false,
     getPrimaryWorkAreaSafe: () => (
       typeof overrides.getPrimaryWorkAreaSafe === "function"
@@ -186,6 +189,7 @@ function createRuntime(overrides = {}) {
       : {}),
     reassertWinTopmost: (...args) => calls.push(["reassertWinTopmost", ...args]),
     scheduleHwndRecovery: () => calls.push(["scheduleHwndRecovery"]),
+    ...(overrides.getAlwaysOnTop ? { getAlwaysOnTop: overrides.getAlwaysOnTop } : {}),
     ...(overrides.cloakInspector ? { cloakInspector: overrides.cloakInspector } : {}),
     ...(overrides.noteManualPetShow ? { noteManualPetShow: overrides.noteManualPetShow } : {}),
     ...(overrides.isMiniAnimating ? { isMiniAnimating: overrides.isMiniAnimating } : {}),
@@ -201,6 +205,7 @@ function createRuntime(overrides = {}) {
     isNearWorkAreaEdge: () => overrides.nearEdge || false,
     flushRuntimeStateToPrefs: () => calls.push(["flushRuntimeStateToPrefs"]),
     handleMiniDisplayChange: () => calls.push(["handleMiniDisplayChange"]),
+    notifyMiniTopologyChangedDuringTransition: overrides.notifyMiniTopologyChangedDuringTransition,
     exitMiniMode: () => calls.push(["exitMiniMode"]),
     crashReloadLimit: overrides.crashReloadLimit,
     crashReloadWindowMs: overrides.crashReloadWindowMs,
@@ -222,6 +227,414 @@ function createRuntime(overrides = {}) {
     setHitWin: (win) => { hitWin = win; },
   };
 }
+
+describe("display reconnect placement (#118)", () => {
+  const { findNearestWorkArea } = require("../src/work-area");
+  function display(id, x, width = 1000) {
+    const workArea = { x, y: 0, width, height: 800 };
+    return { id, workArea, bounds: { ...workArea } };
+  }
+  const a = display(1, 0);
+  const b = display(2, 1000);
+  const c = display(3, 2000);
+  const start = { x: 2230, y: 100, width: 100, height: 100 };
+
+  function setup(overrides = {}) {
+    let online = [a, b, c];
+    const cursor = { x: 100, y: 100 };
+    const h = createRuntime({
+      renderWin: makeWindow(start),
+      clock: createFakeClock(),
+      getAllDisplays: () => online,
+      getPrimaryDisplay: () => a,
+      getPrimaryWorkAreaSafe: () => a.workArea,
+      getDisplayNearestPoint: ({ x, y }) => {
+        const wa = findNearestWorkArea(online, a.workArea, x, y);
+        return online.find((d) => d.workArea === wa);
+      },
+      getNearestWorkArea: (x, y) => findNearestWorkArea(online, a.workArea, x, y),
+      cursor: () => ({ ...cursor }),
+      ...overrides,
+    });
+    // createRenderWindow() adopts the window's initial bounds; the fake
+    // render window here needs the same write for the placement snapshot.
+    h.runtime.applyPetWindowBounds(h.runtime.getPetWindowBounds());
+    h.calls.length = 0;
+    return {
+      ...h, cursor,
+      unplug(d) {
+        online = online.filter((item) => item.id !== d.id);
+        h.runtime.handleDisplayRemoved(d);
+      },
+      plug(d) {
+        online = [...online, d];
+        return h.runtime.handleDisplayAdded(d);
+      },
+    };
+  }
+
+  it("restores the first displaced position after cascading removals and ignores other displays", () => {
+    const h = setup();
+    h.unplug(c);
+    assert.equal(h.runtime.getPetWindowBounds().x, 1925);
+    h.unplug(b);
+    assert.equal(h.runtime.getPetWindowBounds().x, 925);
+    h.plug(b);
+    assert.equal(h.runtime.getPetWindowBounds().x, 925);
+    h.plug(c);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), start);
+    assert.equal(h.calls.filter(([name]) => name === "flushRuntimeStateToPrefs").length, 1);
+  });
+
+  it("does not remember a removal that left the pet in place", () => {
+    const h = setup();
+    h.unplug(b);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), start);
+    h.plug(b);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), start);
+    assert.ok(!h.calls.some(([name]) => name === "flushRuntimeStateToPrefs"));
+  });
+
+  it("restores relative to the reconnected work area using its current size and visual clamp", () => {
+    const h = setup({
+      renderWin: makeWindow({ ...start, x: 2925 }),
+      getEffectiveCurrentPixelSize: (area) => {
+        const side = area?.width === 600 ? 160 : 100;
+        return { width: side, height: side };
+      },
+    });
+    h.unplug(c);
+    const moved = display(c.id, -600, 600);
+    h.plug(moved);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), { x: -120, y: start.y, width: 160, height: 160 });
+  });
+
+  it("preserves a partially offscreen position at the visual clamp limit", () => {
+    const h = setup({ renderWin: makeWindow({ ...start, x: 2925 }) });
+    h.unplug(c);
+    h.plug(c);
+    assert.equal(h.runtime.getPetWindowBounds().x, 2925);
+  });
+
+  for (const action of ["drag", "primary", "send"]) {
+    it("cancels pending restoration after a manual " + action, () => {
+      const h = setup();
+      h.unplug(c);
+      if (action === "drag") {
+        h.runtime.setDragLocked(true);
+        h.runtime.beginDragSnapshot();
+        h.cursor.x -= 80;
+        h.runtime.moveWindowForDrag();
+        h.runtime.setDragLocked(false);
+        h.runtime.clearDragSnapshot();
+      } else if (action === "primary") {
+        h.runtime.bringPetToPrimaryDisplay();
+      } else {
+        h.runtime.applyPetWindowBounds({ ...start, x: 230 }, { manualPlacement: true });
+      }
+      const chosen = h.runtime.getPetWindowBounds();
+      h.plug(c);
+      assert.deepEqual(h.runtime.getPetWindowBounds(), chosen);
+    });
+  }
+
+  it("does not treat a click without movement as a manual position change", () => {
+    const h = setup();
+    h.unplug(c);
+    h.runtime.setDragLocked(true);
+    h.runtime.beginDragSnapshot();
+    h.runtime.setDragLocked(false);
+    h.runtime.clearDragSnapshot();
+    h.plug(c);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), start);
+  });
+
+  it("never restores to a different display that takes the original screen's place", () => {
+    const h = setup();
+    h.unplug(c);
+    const current = h.runtime.getPetWindowBounds();
+    const replacement = display(4, c.workArea.x);
+    h.plug(replacement);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), current);
+    h.unplug(replacement);
+    h.plug(c);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), start);
+  });
+
+  it("keeps mini animation in control when the original display reconnects", () => {
+    let transitioning = false;
+    let deferred = 0;
+    const h = setup({
+      miniTransitioning: () => transitioning,
+      notifyMiniTopologyChangedDuringTransition: () => { deferred++; },
+    });
+    h.unplug(c);
+    const current = h.runtime.getPetWindowBounds();
+    transitioning = true;
+    h.plug(c);
+    assert.equal(deferred, 1);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), current);
+  });
+
+  // The Mac setup from the PR #1478 review: the external primary on the left,
+  // the laptop screen to its right. Unplugging the external screen makes the
+  // laptop the primary and shifts its coordinates to the origin.
+  const external = {
+    id: 2,
+    bounds: { x: 0, y: 0, width: 3440, height: 1440 },
+    workArea: { x: 0, y: 30, width: 3440, height: 1268 },
+  };
+  const laptop = {
+    id: 1,
+    bounds: { x: 3440, y: 333, width: 1710, height: 1107 },
+    workArea: { x: 3440, y: 367, width: 1710, height: 1073 },
+  };
+  const laptopAlone = {
+    id: 1,
+    bounds: { x: 0, y: 0, width: 1710, height: 1107 },
+    workArea: { x: 0, y: 34, width: 1710, height: 931 },
+  };
+  const externalReconnectedRight = {
+    id: 2,
+    bounds: { x: 1710, y: 0, width: 1920, height: 1080 },
+    workArea: { x: 1710, y: 30, width: 1920, height: 908 },
+  };
+
+  function setupMac(start, overrides = {}) {
+    let online = [external, laptop];
+    const primary = () => online.find((d) => d.id === external.id) || online[0];
+    const clock = createFakeClock();
+    const cursor = { x: start.x + 50, y: start.y + 50 };
+    const h = createRuntime({
+      isWin: false,
+      isMac: true,
+      renderWin: makeWindow(start),
+      clock,
+      getAllDisplays: () => online,
+      getPrimaryDisplay: () => primary(),
+      getPrimaryWorkAreaSafe: () => primary().workArea,
+      getDisplayNearestPoint: ({ x, y }) => {
+        const wa = findNearestWorkArea(online, primary().workArea, x, y);
+        return online.find((d) => d.workArea === wa);
+      },
+      getNearestWorkArea: (x, y) => findNearestWorkArea(online, primary().workArea, x, y),
+      cursor: () => ({ ...cursor }),
+      ...overrides,
+    });
+    h.runtime.applyPetWindowBounds(h.runtime.getPetWindowBounds());
+    h.calls.length = 0;
+    return {
+      ...h, clock, cursor,
+      setOnline(...displays) { online = displays; },
+    };
+  }
+
+  const onExternal = { x: 344, y: 474, width: 100, height: 100 };
+  const flushes = (h) => h.calls.filter(([name]) => name === "flushRuntimeStateToPrefs").length;
+
+  it("restores after the primary display left and the surviving screen shifted to the origin", () => {
+    const h = setupMac(onExternal);
+    h.setOnline(laptopAlone);
+    h.runtime.handleDisplayRemoved(external);
+    // (344,474) also fits the shifted laptop screen, so the pet never moved.
+    assert.deepEqual(h.runtime.getPetWindowBounds(), onExternal);
+    h.setOnline(externalReconnectedRight, laptop);
+    assert.equal(h.runtime.handleDisplayAdded(externalReconnectedRight), true);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), { x: 2054, y: 474, width: 100, height: 100 });
+    assert.equal(flushes(h), 1);
+  });
+
+  it("restores to the original position when the primary display returns as it was", () => {
+    const h = setupMac(onExternal);
+    h.setOnline(laptopAlone);
+    h.runtime.handleDisplayRemoved(external);
+    h.setOnline(external, laptop);
+    assert.equal(h.runtime.handleDisplayAdded(external), true);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), onExternal);
+    assert.equal(flushes(h), 1);
+  });
+
+  it("does not remember a removal of a display the pet was not on", () => {
+    const h = setupMac({ x: 3840, y: 467, width: 100, height: 100 });
+    h.setOnline(laptopAlone);
+    h.runtime.handleDisplayRemoved(external);
+    h.setOnline(external, laptop);
+    assert.equal(h.runtime.handleDisplayAdded(external), false);
+    assert.ok(!h.calls.some(([name]) => name === "flushRuntimeStateToPrefs"));
+  });
+
+  // macOS moves the native window before Electron reports the display change,
+  // so reconcile may rebase the logical bounds onto that position first.
+  function rebaseToNative(h, bounds) {
+    wireNativeGeometryListeners(h);
+    h.clock.advance(500);
+    h.renderWin.bounds = { ...bounds };
+    h.renderWin.emit("move");
+    h.clock.advance(200);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), bounds);
+  }
+
+  it("restores the user's position after a rebase onto a system-moved window", () => {
+    const h = setupMac(onExternal);
+    rebaseToNative(h, { x: 344, y: 141, width: 100, height: 100 });
+    h.setOnline(laptopAlone);
+    h.runtime.handleDisplayRemoved(external);
+    h.setOnline(externalReconnectedRight, laptop);
+    assert.equal(h.runtime.handleDisplayAdded(externalReconnectedRight), true);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), { x: 2054, y: 474, width: 100, height: 100 });
+    assert.equal(flushes(h), 1);
+  });
+
+  it("does not remember a removal after a rebase when the pet is on the surviving display", () => {
+    const h = setupMac({ x: 3840, y: 467, width: 100, height: 100 });
+    rebaseToNative(h, { x: 3840, y: 500, width: 100, height: 100 });
+    h.setOnline(laptopAlone);
+    h.runtime.handleDisplayRemoved(external);
+    h.setOnline(external, laptop);
+    assert.equal(h.runtime.handleDisplayAdded(external), false);
+    assert.ok(!h.calls.some(([name]) => name === "flushRuntimeStateToPrefs"));
+  });
+
+  it("keeps a pending restore when a manual placement writes the unchanged position", () => {
+    const h = setupMac(onExternal);
+    h.setOnline(laptopAlone);
+    h.runtime.handleDisplayRemoved(external);
+    const current = h.runtime.getPetWindowBounds();
+    h.runtime.applyPetWindowBounds(current, { manualPlacement: true });
+    h.setOnline(externalReconnectedRight, laptop);
+    assert.equal(h.runtime.handleDisplayAdded(externalReconnectedRight), true);
+    assert.deepEqual(h.runtime.getPetWindowBounds(), { x: 2054, y: 474, width: 100, height: 100 });
+    assert.equal(flushes(h), 1);
+  });
+
+  it("cancels a pending restore when a manual placement moves the pet", () => {
+    const h = setupMac(onExternal);
+    h.setOnline(laptopAlone);
+    h.runtime.handleDisplayRemoved(external);
+    const chosen = { ...h.runtime.getPetWindowBounds(), x: 244 };
+    h.runtime.applyPetWindowBounds(chosen, { manualPlacement: true });
+    h.setOnline(externalReconnectedRight, laptop);
+    assert.equal(h.runtime.handleDisplayAdded(externalReconnectedRight), false);
+    // The regular reflow decides the final position; it must not be the restore target.
+    assert.notEqual(h.runtime.getPetWindowBounds().x, 2054);
+    assert.ok(!h.calls.some(([name]) => name === "flushRuntimeStateToPrefs"));
+  });
+
+  it("cancels a pending restore when a quick Windows drop fills in an unsampled move", () => {
+    const h = setup();
+    h.unplug(c);
+    h.runtime.setDragLocked(true);
+    h.runtime.beginDragSnapshot();
+    h.runtime.setDragLocked(false, { x: 44, y: 16 });
+    h.runtime.clearDragSnapshot();
+    assert.equal(h.plug(c), false);
+    assert.ok(!h.calls.some(([name]) => name === "flushRuntimeStateToPrefs"));
+  });
+});
+
+describe("macOS hit-window native drift recovery", () => {
+  function setup(extra = {}) {
+    const clock = createFakeClock();
+    const logs = [];
+    const h = createRuntime({ isWin: false, isMac: true, clock, edgeLog: (s) => logs.push(s), ...extra });
+    h.runtime.syncHitWin();
+    const target = { ...h.hitWin.bounds };
+    clock.advance(2000);
+    h.hitWin.calls.length = 0;
+    return { h, clock, target, logs };
+  }
+
+  it("repairs a same-target native drift on an ordinary sync", () => {
+    const { h, target } = setup();
+    h.hitWin.bounds.y += 363;
+    assert.deepEqual(h.runtime.syncHitWin(), { applied: true, deferred: false });
+    assert.deepEqual(h.hitWin.bounds, target);
+  });
+
+  it("repairs a late move event after all topology checks have completed", () => {
+    const { h, clock, target } = setup();
+    h.runtime.handleDisplayMetricsChanged();
+    clock.advance(5000);
+    h.hitWin.bounds.y += 363;
+    h.runtime.onHitNativeGeometryEvent();
+    clock.advance(250);
+    assert.deepEqual(h.hitWin.bounds, target);
+    clock.advance(5000);
+    assert.equal(clock.pendingCount(), 0);
+  });
+
+  it("catches a delayed native move without a move event and stops polling", () => {
+    const { h, clock, target } = setup();
+    h.runtime.handleDisplayMetricsChanged();
+    clock.advance(400);
+    h.hitWin.bounds.y += 363;
+    clock.advance(400);
+    assert.deepEqual(h.hitWin.bounds, target);
+    clock.advance(5000);
+    assert.equal(clock.pendingCount(), 0);
+    const count = h.hitWin.calls.length;
+    clock.advance(60000);
+    assert.equal(h.hitWin.calls.length, count);
+  });
+
+  it("bounds rejected native writes even with repeated sync and native echoes", () => {
+    const { h, clock, target, logs } = setup();
+    h.hitWin.bounds.y += 363;
+    h.hitWin.setBounds = (rect) => {
+      h.hitWin.calls.push(["setBounds", rect]);
+      h.runtime.onHitNativeGeometryEvent();
+    };
+    h.runtime.onHitNativeGeometryEvent();
+    clock.advance(10000);
+    for (let i = 0; i < 20; i++) h.runtime.syncHitWin();
+    assert.equal(h.hitWin.calls.filter(([name]) => name === "setBounds").length, 2);
+    assert.deepEqual(h.runtime.syncHitWin(), { applied: false, deferred: false });
+    assert.equal(logs.filter((s) => s.includes("action=mac-repair-limit")).length, 1);
+    assert.equal(clock.pendingCount(), 0);
+    // A new topology may make a previously rejected location writable.
+    h.hitWin.setBounds = (rect) => { h.hitWin.bounds = { ...rect }; };
+    h.runtime.handleDisplayMetricsChanged();
+    clock.advance(5000);
+    assert.deepEqual(h.hitWin.bounds, target);
+  });
+
+  for (const kind of ["drag", "mini", "peek", "preview", "roam"]) {
+    it(`defers native repair during ${kind}, then derives the latest target on release`, () => {
+      let active = false;
+      const { h, clock } = setup({
+        miniTransitioning: () => active && kind === "mini",
+        isMiniAnimating: () => active && kind === "peek",
+        isRoamAnimating: () => active && kind === "roam",
+      });
+      active = true;
+      if (kind === "drag") h.runtime.setDragLocked(true);
+      if (kind === "preview") h.runtime.beginSettingsSizePreviewProtection();
+      h.hitWin.bounds.y += 363;
+      h.runtime.onHitNativeGeometryEvent();
+      clock.advance(5000);
+      assert.equal(h.hitWin.calls.filter(([name]) => name === "setBounds").length, 0);
+      // The render may change during the protected period. Recovery must
+      // not replay the old hit rect.
+      h.renderWin.bounds.x += 50;
+      active = false;
+      if (kind === "drag") h.runtime.setDragLocked(false);
+      else if (kind === "preview") h.runtime.endSettingsSizePreviewProtection();
+      else h.runtime.releaseReconcileProtection();
+      clock.advance(500);
+      assert.deepEqual(h.hitWin.bounds, h.renderWin.bounds);
+      assert.equal(clock.pendingCount(), 0);
+    });
+  }
+
+  it("does not keep topology timers alive after the windows are destroyed", () => {
+    const { h, clock } = setup();
+    h.runtime.handleDisplayMetricsChanged();
+    h.hitWin.destroyed = true;
+    h.renderWin.destroyed = true;
+    clock.advance(5000);
+    assert.equal(clock.pendingCount(), 0);
+  });
+});
 
 describe("macOS physical edge pinning (#241)", () => {
   const dockDisplay = {
@@ -2816,14 +3229,332 @@ function createPetRenderWindowForTest(harness, BrowserWindow, extraOptions = {})
   });
 }
 
-function createPetHitWindowForTest(harness, BrowserWindow) {
+function createPetHitWindowForTest(harness, BrowserWindow, extraOptions = {}) {
   return harness.runtime.createHitWindow({
     BrowserWindow,
     preloadPath: "preload-hit.js",
     loadFilePath: "hit.html",
     hitThemeConfig: { ok: true },
+    ...extraOptions,
   });
 }
+
+describe("Windows input renderer loss during a drag (#997)", () => {
+  function setup({ mini = false, transitioning = false, quitting = false, isWin = true,
+    onStrandedDragLockReleased = null, flushRuntimeStateToPrefs = null } = {}) {
+    const displays = [
+      { id: 1, bounds: { x: 0, y: 0, width: 2294, height: 960 }, workArea: { x: 0, y: 0, width: 2294, height: 912 } },
+      { id: 2, bounds: { x: 484, y: 960, width: 1537, height: 864 }, workArea: { x: 484, y: 960, width: 1537, height: 816 } },
+    ];
+    const { findNearestWorkArea } = require("../src/work-area");
+    const size = { width: 206, height: 206 };
+    let cursor = { x: 1000, y: 310 };
+    const { runtime, hitWin, calls: runtimeCalls } = createRuntime({
+      isWin, displays, allowEdgePinning: true, effectivePixelSize: size,
+      renderWin: makeWindow({ x: 900, y: 250, ...size }),
+      getNearestWorkArea: (x, y) => findNearestWorkArea(displays, displays[0].workArea, x, y),
+      cursor: () => cursor,
+      onStrandedDragLockReleased: onStrandedDragLockReleased || undefined,
+    });
+    const calls = [];
+    const errors = [];
+    const noop = () => {};
+    const context = {
+      isWin, isQuitting: quitting, hitWin, petWindowRuntime: runtime,
+      dragWatchdog: { disarms: 0, disarm() { this.disarms += 1; } },
+      idlePaused: true, mouseOverPet: true,
+      safeConsoleError: (...args) => errors.push(args),
+      _mini: { getMiniMode: () => mini, getMiniTransitioning: () => transitioning },
+      getPetWindowBounds: runtime.getPetWindowBounds,
+      getEffectiveCurrentPixelSize: () => size,
+      computeFinalDragBounds: runtime.computeFinalDragBounds,
+      applyPetWindowBounds: runtime.applyPetWindowBounds,
+      syncHitWin() { calls.push("hit"); runtime.syncHitWin(); },
+      syncDisplayedVisualGeometry() { calls.push("geometry"); },
+      repositionAnchoredFloatingSurfaces() { calls.push("surfaces"); },
+      sendToRenderer(channel) { calls.push(channel); },
+      flushRuntimeStateToPrefs: flushRuntimeStateToPrefs || (() => { calls.push("save"); }),
+    };
+    // The real shared gesture end, wired to the same functions main passes.
+    let falling = false;
+    const listeners = new Map();
+    context.petInteractionIpc = registerPetInteractionIpc({
+      ipcMain: {
+        on: (channel, listener) => listeners.set(channel, listener),
+        handle: noop, removeListener: noop, removeHandler: noop,
+      },
+      showContextMenu: noop, moveWindowForDrag: noop, setIdlePaused: noop, setLowPowerIdlePaused: noop,
+      isMiniTransitioning: () => transitioning,
+      getCurrentState: () => "idle", getCurrentSvg: () => "idle.svg",
+      sendToRenderer: context.sendToRenderer,
+      syncDisplayedVisualGeometry: context.syncDisplayedVisualGeometry,
+      recoverVisiblePetAfterRendererLoad: noop, settleVisual: noop,
+      setDragLocked: (value) => { calls.push("setDragLocked", value); runtime.setDragLocked(value); },
+      setMouseOverPet: noop, cancelRoam: noop,
+      beginDragSnapshot: noop, clearDragSnapshot: noop,
+      syncHitWin: context.syncHitWin,
+      isMiniMode: () => mini, checkMiniModeSnap: noop, hasPetWindow: () => true,
+      getPetWindowBounds: context.getPetWindowBounds,
+      getCurrentPixelSize: () => size, getEffectiveCurrentPixelSize: () => size,
+      computeDragEndBounds: (bounds, pixelSize) => runtime.computeFinalDragBounds(bounds, pixelSize),
+      applyPetWindowBounds: context.applyPetWindowBounds,
+      flushRuntimeStateToPrefs: context.flushRuntimeStateToPrefs,
+      reassertWinTopmost: noop, scheduleHwndRecovery: noop,
+      repositionFloatingBubbles: context.repositionAnchoredFloatingSurfaces,
+      exitMiniMode: noop, getFocusableLocalHudSessionIds: () => [],
+      focusLog: noop, showDashboard: noop, focusSession: noop, revealSessionHud: noop,
+      statPath: async () => ({}), openTerminalAt: async () => ({ ok: true }),
+      refreshIdleVisualAfterDrag: noop, syncImeEditingPetDodge: noop,
+      startGravityFall: () => { calls.push("fall"); falling = true; return true; },
+      isGravityFalling: () => falling,
+    });
+    const source = fs.readFileSync(path.join(SRC_DIR, "main.js"), "utf8");
+    const match = source.match(/onRenderProcessGone: (\(details, ownedHitWin\) => \{[^]*?\n    \}),/);
+    assert.ok(match);
+    const crash = require("node:vm").runInNewContext(match[1], context);
+    return {
+      runtime, calls, errors, hitWin, context, runtimeCalls,
+      crash: (owner = hitWin) => crash({ reason: "crashed" }, owner),
+      drag() {
+        runtime.setDragLocked(true);
+        runtime.beginDragSnapshot();
+        cursor = { x: 345, y: 906 };
+        runtime.moveWindowForDrag();
+      },
+      // The hit window's own press, through the real IPC.
+      press() { listeners.get("drag-lock")(null, true, "mouse", 8); },
+      // A whole gesture through the real IPC, the way the hit window sends it.
+      release() {
+        listeners.get("drag-lock")(null, false, "mouse", 7, undefined);
+        listeners.get("drag-end")(null, false);
+      },
+    };
+  }
+
+  it("the next normal drag still ends normally after main finished one on the hit window's behalf (#1481)", () => {
+    // No drag-end ever arrives for the gesture main finished, so nothing
+    // resets that marker on its own: the next release must not be skipped.
+    const h = setup();
+    h.drag();
+    h.crash();
+    assert.equal(h.calls.filter((c) => c === "save").length, 1, "the crash finished the stranded gesture once");
+    assert.equal(h.calls.filter((c) => c === "fall").length, 1);
+
+    // Both drags end at the same spot, so the second clamp writes nothing: the
+    // fall is what shows the release went through the shared end, not a skip.
+    h.press();
+    h.drag();
+    h.release();
+    assert.equal(h.calls.filter((c) => c === "fall").length, 2, "the next release starts its own fall");
+    assert.equal(h.runtime.isDragLocked(), false);
+  });
+
+  it("applies the normal final clamp when the input renderer cannot send drag-end", () => {
+    const h = setup();
+    h.drag();
+    const loose = h.runtime.getPetWindowBounds();
+    assert.equal(loose.y, 846);
+    const expected = h.runtime.computeFinalDragBounds(loose, { width: 206, height: 206 });
+    assert.ok(expected.y < loose.y);
+    h.crash();
+    assert.deepStrictEqual(h.runtime.getPetWindowBounds(), expected);
+    assert.equal(h.runtime.isDragLocked(), false);
+    assert.equal(h.context.dragWatchdog.disarms, 1);
+    assert.equal(h.context.idlePaused, false);
+    assert.equal(h.context.mouseOverPet, false);
+    assert.deepStrictEqual(h.calls, ["save", "hit", "geometry", "surfaces", "fall", "setDragLocked", false]);
+    // The Session HUD follows the clamp: applying the bounds repositions it.
+    const hudMoves = h.runtimeCalls.filter(([name]) => name === "repositionSessionHud").length;
+    assert.ok(hudMoves >= 1, "the Session HUD is repositioned after the clamp");
+    assert.ok(h.hitWin.calls.some(([name]) => name === "reload"));
+  });
+
+  it("finishes the interrupted drag like a drop so the pet falls, and the drag pose ends after it lands (#1481)", () => {
+    const h = setup();
+    h.drag();
+    h.crash();
+    assert.ok(h.calls.includes("fall"), "the crash recovery starts the fall through the shared path");
+    assert.ok(!h.calls.includes("end-drag-reaction"), "the drag pose is held until the fall ends");
+    assert.equal(h.runtime.isDragLocked(), false);
+    assert.equal(h.hitWin.calls.filter(([name]) => name === "reload").length, 1, "the hit window reloads exactly once");
+  });
+
+  it("does not re-place the pet while a mini transition is under way (#1481)", () => {
+    const h = setup({ transitioning: true });
+    h.drag();
+    const before = h.runtime.getPetWindowBounds();
+    h.crash();
+    assert.deepStrictEqual(h.runtime.getPetWindowBounds(), before, "no final clamp during the transition");
+    assert.ok(!h.calls.includes("fall"), "no fall during the transition");
+    assert.deepEqual(h.calls.filter((c) => c !== "setDragLocked" && c !== false), ["end-drag-reaction"]);
+    assert.equal(h.runtime.isDragLocked(), false);
+    assert.ok(h.hitWin.calls.some(([name]) => name === "reload"));
+  });
+
+  it("a failing step in the crash recovery does not skip the cleanup after it (#1481)", () => {
+    // The save fails inside the real finish; the IPC registered it, so the
+    // throw really runs.
+    const h = setup({ flushRuntimeStateToPrefs: () => { throw new Error("disk full"); } });
+    h.drag();
+    h.crash();
+    assert.ok(!h.calls.includes("save"), "the save threw instead of recording");
+    assert.ok(h.errors.some(([, message]) => /disk full/.test(String(message))), "the failure is logged");
+    assert.ok(h.calls.includes("end-drag-reaction"), "the drag pose still ends (no fall started)");
+    assert.equal(h.runtime.isDragLocked(), false, "the lock is still freed");
+    assert.equal(h.hitWin.calls.filter(([name]) => name === "reload").length, 1, "the reload still runs");
+  });
+
+  it("the hit window reloads even when releasing the lock throws in the crash recovery", () => {
+    const h = setup();
+    h.drag();
+    h.context.petWindowRuntime.setDragLocked = () => { throw new Error("lock stuck"); };
+    assert.throws(() => h.crash(), /lock stuck/);
+    assert.equal(h.hitWin.calls.filter(([name]) => name === "reload").length, 1, "the reload does not depend on the lock release");
+  });
+
+  it("leaves stale owners and shutdown alone", () => {
+    const h = setup();
+    h.drag();
+    h.crash(makeWindow());
+    assert.equal(h.runtime.isDragLocked(), true);
+    assert.equal(h.context.dragWatchdog.disarms, 0);
+    const closing = setup({ quitting: true });
+    closing.crash();
+    assert.deepStrictEqual(closing.hitWin.calls, []);
+  });
+
+  it("treats a stationary press like a normal release that never moved", () => {
+    const h = setup();
+    const before = h.runtime.getPetWindowBounds();
+    h.runtime.setDragLocked(true);
+    h.runtime.beginDragSnapshot();
+    h.crash();
+    assert.deepStrictEqual(h.runtime.getPetWindowBounds(), before, "no movement");
+  });
+
+  it("does not re-place the pet on an ordinary crash, in Mini mode or off Windows", () => {
+    for (const options of [{}, { mini: true }, { isWin: false }]) {
+      const h = setup(options);
+      if (options.mini || options.isWin === false) h.drag();
+      const before = h.runtime.getPetWindowBounds();
+      h.crash();
+      assert.deepStrictEqual(h.runtime.getPetWindowBounds(), before);
+      assert.ok(!h.calls.includes("save") && !h.calls.includes("fall"), "no clamp or fall");
+      assert.deepEqual(h.calls.filter((c) => c === "end-drag-reaction"), options.mini ? ["end-drag-reaction"] : []);
+      assert.ok(h.hitWin.calls.some(([name]) => name === "reload"));
+    }
+  });
+
+  it("the watchdog release and the crash recovery never finish the gesture twice (#1481)", () => {
+    const { createWinDragWatchdog } = require("../src/win-drag-watchdog");
+    for (const order of ["watchdog first", "crash first"]) {
+      const timers = [];
+      let buttonDown = true;
+      let clock = 0;
+      let watchdog;
+      const h = setup({ onStrandedDragLockReleased: (dragId, { finishGesture }) => {
+        // The real hook from main.js: disarm, tell the hit window, and for the
+        // watchdog's release arm main's own finish (fired by the test), bound
+        // to the press that held the lock.
+        watchdog.disarm();
+        if (finishGesture) {
+          const holderPress = ipc.currentDragLockHolderPress();
+          timers.push(() => ipc.finishDragGestureOnBehalf(dragId, holderPress));
+        }
+      } });
+      const ipc = h.context.petInteractionIpc;
+      watchdog = createWinDragWatchdog({
+        isWin: true,
+        now: () => clock,
+        bindings: { getSystemMetrics: () => 0, getAsyncKeyState: () => (buttonDown ? -32768 : 0) },
+        onStrandedRelease: (dragId) => { h.runtime.releaseStrandedDragLock(dragId, { finishGesture: true }); },
+      });
+      h.context.dragWatchdog = watchdog;
+      h.drag();
+      watchdog.onDragStart({ dragId: 7, pointerType: "mouse" });
+      assert.equal(watchdog.isArmed(), true, `${order}: the watchdog armed`);
+      buttonDown = false;
+      // Two up reads graceMs apart: the watchdog's stranded-release condition.
+      assert.equal(watchdog.tick(), false, `${order}: the first up read starts the grace window`);
+      clock += 150;
+
+      if (order === "watchdog first") {
+        assert.equal(watchdog.tick(), true, `${order}: the watchdog released the lock`);
+        assert.equal(h.runtime.isDragLocked(), false, `${order}: the watchdog freed the lock`);
+        h.crash();
+      } else {
+        h.crash();
+        assert.equal(h.runtime.isDragLocked(), false, `${order}: the crash freed the lock`);
+        assert.equal(watchdog.tick(), false, `${order}: the crash disarmed the watchdog`);
+      }
+      timers.forEach((fire) => fire());
+
+      assert.equal(h.calls.filter((c) => c === "save").length, 1, `${order}: one final clamp`);
+      assert.equal(h.calls.filter((c) => c === "fall").length, 1, `${order}: one fall`);
+      assert.equal(h.runtime.isDragLocked(), false, `${order}: the lock is free`);
+      assert.equal(h.hitWin.calls.filter(([name]) => name === "reload").length, 1, `${order}: one reload`);
+    }
+  });
+});
+
+describe("pet window close requests", () => {
+  for (const [windowName, createWindow] of [
+    ["render", createPetRenderWindowForTest],
+    ["hit", createPetHitWindowForTest],
+  ]) {
+    it(`issue #1335: Windows ${windowName} window ignores close without changing visibility`, () => {
+      const harness = createRuntime({ isWin: true, isMac: false, isLinux: false });
+      const win = createWindow(harness, makePatchedBrowserWindow(), {
+        isQuitting: () => false,
+      });
+
+      for (const visible of [true, false]) {
+        win.visible = visible;
+        win.calls.length = 0;
+        harness.calls.length = 0;
+        harness.renderWin.calls.length = 0;
+        harness.hitWin.calls.length = 0;
+        let prevented = 0;
+
+        win.emit("close", { preventDefault: () => { prevented += 1; } });
+
+        assert.equal(prevented, 1);
+        assert.equal(win.visible, visible);
+        assert.equal(harness.runtime.isPetEffectivelyHidden(), false);
+        assert.deepStrictEqual(win.calls, []);
+        assert.deepStrictEqual(harness.calls, []);
+        assert.deepStrictEqual(harness.renderWin.calls, []);
+        assert.deepStrictEqual(harness.hitWin.calls, []);
+      }
+    });
+
+    it(`issue #1335: Windows ${windowName} window allows close while quitting`, () => {
+      const harness = createRuntime({ isWin: true, isMac: false, isLinux: false });
+      let quitting = false;
+      const win = createWindow(harness, makePatchedBrowserWindow(), {
+        isQuitting: () => quitting,
+      });
+      quitting = true;
+      let prevented = 0;
+
+      win.emit("close", { preventDefault: () => { prevented += 1; } });
+
+      assert.equal(prevented, 0);
+    });
+
+    it(`issue #1335: macOS ${windowName} window allows close before quit`, () => {
+      const harness = createRuntime({ isWin: false, isMac: true, isLinux: false });
+      const win = createWindow(harness, makePatchedBrowserWindow(), {
+        isQuitting: () => false,
+      });
+      let prevented = 0;
+
+      win.emit("close", { preventDefault: () => { prevented += 1; } });
+
+      assert.equal(prevented, 0);
+    });
+  }
+});
 
 describe("pet-window-runtime", () => {
   it("keeps context menu owner creation outside the pet runtime and preserves parent ownership", () => {
@@ -3158,6 +3889,42 @@ describe("pet-window-runtime", () => {
       { x: 40, y: 0, width: 120, height: 120 },
     ]);
     assert.equal(harness.runtime.getViewportOffsetY(), 25);
+  });
+
+  it("creates the pet body in the normal band when the master always-on-top pref is off (#1275)", () => {
+    const instances = [];
+    const harness = createRuntime({ getAlwaysOnTop: () => false });
+
+    harness.runtime.createRenderWindow({
+      BrowserWindow: makeBrowserWindow(instances),
+      size: { width: 120, height: 120 },
+      initialWindowBounds: { x: 40, y: 0, width: 120, height: 120 },
+      initialVirtualBounds: { x: 40, y: 0, width: 120, height: 120 },
+      preloadPath: "preload.js",
+      loadFilePath: "index.html",
+      themeConfig: { ok: true },
+      setRenderWindow: harness.setRenderWin,
+      isQuitting: () => false,
+    });
+    harness.runtime.createHitWindow({
+      BrowserWindow: makeBrowserWindow(instances),
+      preloadPath: "preload-hit.js",
+      loadFilePath: "hit.html",
+      hitThemeConfig: { ok: true },
+    });
+
+    assert.equal(instances[0].options.alwaysOnTop, false, "render window constructor");
+    assert.equal(instances[1].options.alwaysOnTop, false, "hit window constructor");
+    assert.equal(
+      instances[0].calls.find((call) => call[0] === "setAlwaysOnTop"),
+      undefined,
+      "no Windows topmost-level write for the render window"
+    );
+    assert.equal(
+      instances[1].calls.find((call) => call[0] === "setAlwaysOnTop"),
+      undefined,
+      "no Windows topmost-level write for the hit window"
+    );
   });
 
   it("flushes runtime prefs once during Windows session end", () => {
@@ -3673,6 +4440,83 @@ describe("pet-window-runtime", () => {
     assert.equal(setBoundsCalls.length, 0);
   });
 
+  for (const handlerName of [
+    "handleDisplayMetricsChanged",
+    "handleDisplayRemoved",
+    "handleDisplayAdded",
+  ]) {
+    it(`${handlerName} reasserts a macOS hit window that the OS moved away from an unchanged render window`, () => {
+      const renderWin = makeWindow({ x: 200, y: 100, width: 100, height: 100 });
+      const hitWin = makeWindow({ x: 200, y: 100, width: 100, height: 100 });
+      const harness = createRuntime({
+        isWin: false,
+        isMac: true,
+        renderWin,
+        hitWin,
+        effectivePixelSize: { width: 100, height: 100 },
+        currentPixelSize: { width: 100, height: 100 },
+      });
+
+      // Seed the same-target optimization, then reproduce AppKit moving only
+      // the transparent input window during an unplug/scale transition. No
+      // native move event is required for the regression: the topology
+      // handler itself must invalidate the stale requested-rect cache.
+      harness.runtime.syncHitWin();
+      renderWin.calls.length = 0;
+      hitWin.calls.length = 0;
+      hitWin.bounds = { x: 200, y: 160, width: 100, height: 100 };
+
+      harness.runtime[handlerName]();
+
+      assert.deepEqual(
+        renderWin.calls.filter((call) => call[0] === "setBounds"),
+        [],
+        "an already-correct visual window should not be needlessly rewritten"
+      );
+      assert.deepEqual(
+        hitWin.calls.filter((call) => call[0] === "setBounds"),
+        [["setBounds", { x: 200, y: 100, width: 100, height: 100 }]],
+        "the native hit window must be realigned even though its derived target did not change"
+      );
+    });
+  }
+
+  for (const handlerName of ["handleDisplayMetricsChanged", "handleDisplayRemoved", "handleDisplayAdded"]) {
+    it(`${handlerName} preserves pointer capture and repairs stale hit geometry on the release sync`, () => {
+      const harness = createRuntime({ isWin: false, isMac: true });
+      harness.runtime.syncHitWin();
+      const target = { ...harness.hitWin.bounds };
+      harness.hitWin.bounds.y += 363;
+      harness.hitWin.calls.length = 0;
+      harness.runtime.setDragLocked(true);
+      harness.runtime[handlerName]();
+      assert.equal(harness.hitWin.calls.filter(([name]) => name === "setBounds").length, 0);
+      harness.runtime.setDragLocked(false);
+      harness.runtime.syncHitWin();
+      assert.deepEqual(harness.hitWin.bounds, target);
+      harness.hitWin.calls.length = 0;
+      harness.runtime.syncHitWin();
+      assert.equal(harness.hitWin.calls.filter(([name]) => name === "setBounds").length, 0,
+        "normal steady-state sync must retain the same-target optimization");
+    });
+
+    for (const protection of ["miniTransitioning", "isMiniAnimating"]) {
+      it(`${handlerName} defers stale-hit repair during ${protection}`, () => {
+        const harness = createRuntime({
+          isWin: false, isMac: true,
+          ...(protection === "isMiniAnimating" ? { isMiniAnimating: () => true } : { miniTransitioning: true }),
+        });
+        harness.runtime.syncHitWin();
+        harness.hitWin.bounds.y += 363;
+        harness.hitWin.calls.length = 0;
+        harness.renderWin.calls.length = 0;
+        harness.runtime[handlerName]();
+        assert.equal(harness.hitWin.calls.filter(([name]) => name === "setBounds").length, 0);
+        assert.equal(harness.renderWin.calls.filter(([name]) => name === "setBounds").length, 0);
+      });
+    }
+  }
+
   it("brings the pet to primary display and flushes runtime prefs", () => {
     const harness = createRuntime({
       effectivePixelSize: { width: 200, height: 160 },
@@ -4036,6 +4880,39 @@ describe("pet-window-runtime cloak self-heal (#525)", () => {
 // restore, and a manual show (setPetHidden(false)) clears the auto flag so
 // "show" always means show NOW.
 describe("fullscreen auto-hide visibility layer (#935)", () => {
+  it("T9: meeting restore clears only manual hide and preserves fullscreen suppression without show intent", () => {
+    const notes = [];
+    const h = createRuntime({ noteManualPetShow: () => notes.push("show") });
+    h.runtime.setFullscreenAutoHidden(true);
+    h.runtime.setPetHidden(true, { keepFullscreenAutoHide: true });
+    assert.equal(h.runtime.isPetHidden(), true, "the option does not inhibit hiding");
+    h.renderWin.calls.length = 0;
+    h.calls.length = 0;
+    const result = h.runtime.setPetHidden(false, { keepFullscreenAutoHide: true });
+    assert.deepStrictEqual(result, { applied: true, deferred: false, changed: false });
+    assert.equal(h.runtime.isPetHidden(), false);
+    assert.equal(h.runtime.isFullscreenAutoHidden(), true);
+    assert.equal(h.runtime.isPetEffectivelyHidden(), true);
+    assert.deepStrictEqual(notes, []);
+    assert.ok(!h.renderWin.calls.some(([name]) => name === "showInactive"));
+    assert.ok(!h.calls.some(([name, value]) => name === "setFloatingSurfacesFullscreenSuppressed" && value === false));
+  });
+
+  it("R3: meeting restore shows the pet when fullscreen auto-hide is off", () => {
+    const h = createRuntime();
+    assert.equal(h.runtime.isFullscreenAutoHidden(), false);
+    h.runtime.setPetHidden(true);
+    assert.equal(h.runtime.isPetHidden(), true);
+    assert.equal(h.runtime.isPetEffectivelyHidden(), true);
+    h.renderWin.calls.length = 0;
+    const result = h.runtime.setPetHidden(false, { keepFullscreenAutoHide: true });
+    assert.deepStrictEqual(result, { applied: true, deferred: false, changed: true });
+    assert.equal(h.runtime.isPetHidden(), false);
+    assert.equal(h.runtime.isFullscreenAutoHidden(), false);
+    assert.equal(h.runtime.isPetEffectivelyHidden(), false);
+    assert.ok(h.renderWin.calls.some(([name]) => name === "showInactive"));
+  });
+
   it("setFullscreenAutoHidden hides the pet without touching the manual state", () => {
     const h = createRuntime();
     const r = h.runtime.setFullscreenAutoHidden(true);
@@ -4188,6 +5065,122 @@ describe("fullscreen auto-hide visibility layer (#935)", () => {
   });
 });
 
+describe("hidden pet page: renderer notification", () => {
+  it("notifies once per manual hide/show edge", () => {
+    const h = createRuntime();
+    h.runtime.setPetHidden(true);
+    h.runtime.setPetHidden(true);
+    assert.deepStrictEqual(
+      h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+      [["sendToRenderer", "pet-hidden-change", true]],
+    );
+
+    h.runtime.setPetHidden(false);
+    h.runtime.setPetHidden(false);
+    assert.deepStrictEqual(
+      h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+      [["sendToRenderer", "pet-hidden-change", true], ["sendToRenderer", "pet-hidden-change", false]],
+    );
+  });
+
+  it("notifies once per fullscreen auto-hide edge", () => {
+    const h = createRuntime();
+    h.runtime.setFullscreenAutoHidden(true);
+    h.runtime.setFullscreenAutoHidden(true);
+    assert.deepStrictEqual(
+      h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+      [["sendToRenderer", "pet-hidden-change", true]],
+    );
+
+    h.runtime.setFullscreenAutoHidden(false);
+    h.runtime.setFullscreenAutoHidden(false);
+    assert.deepStrictEqual(
+      h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+      [["sendToRenderer", "pet-hidden-change", true], ["sendToRenderer", "pet-hidden-change", false]],
+    );
+  });
+
+  it("notifies only on effective edges when hide layers stack in either order", () => {
+    for (const [first, second] of [
+      ["setPetHidden", "setFullscreenAutoHidden"],
+      ["setFullscreenAutoHidden", "setPetHidden"],
+    ]) {
+      const h = createRuntime();
+      h.runtime[first](true);
+      h.runtime[second](true);
+      assert.deepStrictEqual(
+        h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+        [["sendToRenderer", "pet-hidden-change", true]],
+        `${first} then ${second} should notify only the first hide`,
+      );
+
+      h.runtime.setFullscreenAutoHidden(false);
+      assert.deepStrictEqual(
+        h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+        [["sendToRenderer", "pet-hidden-change", true]],
+        "removing the fullscreen layer leaves the manual hide in effect",
+      );
+
+      h.runtime.setPetHidden(false);
+      assert.deepStrictEqual(
+        h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+        [["sendToRenderer", "pet-hidden-change", true], ["sendToRenderer", "pet-hidden-change", false]],
+      );
+    }
+  });
+
+  it("notifies once when manual show clears the fullscreen layer", () => {
+    const h = createRuntime();
+    h.runtime.setFullscreenAutoHidden(true);
+    h.runtime.setPetHidden(false);
+    assert.deepStrictEqual(
+      h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+      [["sendToRenderer", "pet-hidden-change", true], ["sendToRenderer", "pet-hidden-change", false]],
+    );
+  });
+
+  it("does not notify when a mini transition defers the visibility change", () => {
+    const h = createRuntime({ miniTransitioning: true });
+    assert.deepStrictEqual(h.runtime.setPetHidden(true), { applied: false, deferred: true, changed: false });
+    assert.deepStrictEqual(h.runtime.setFullscreenAutoHidden(true), { applied: false, deferred: true, changed: false });
+    assert.deepStrictEqual(
+      h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+      [],
+    );
+  });
+
+  it("notifies on macOS while non-topmost windows use opacity", () => {
+    const h = createRuntime({ isWin: false, isMac: true, isLinux: false, getAlwaysOnTop: () => false });
+    h.runtime.setPetHidden(true);
+    h.runtime.setPetHidden(false);
+    assert.deepStrictEqual(
+      h.calls.filter((c) => c[0] === "sendToRenderer" && c[1] === "pet-hidden-change"),
+      [["sendToRenderer", "pet-hidden-change", true], ["sendToRenderer", "pet-hidden-change", false]],
+    );
+    assert.deepStrictEqual(
+      h.renderWin.calls.filter((c) => c[0] === "setOpacity"),
+      [["setOpacity", 0], ["setOpacity", 1]],
+    );
+    assert.ok(![...h.renderWin.calls, ...h.hitWin.calls].some((c) => c[0] === "hide" || c[0] === "showInactive"));
+  });
+
+  it("notifies before showing the render window", () => {
+    const h = createRuntime();
+    h.runtime.setPetHidden(true);
+    const showInactive = h.renderWin.showInactive;
+    let notifiedBeforeShow = false;
+    h.renderWin.showInactive = () => {
+      notifiedBeforeShow = h.calls.some((c) => (
+        c[0] === "sendToRenderer" && c[1] === "pet-hidden-change" && c[2] === false
+      ));
+      showInactive();
+    };
+
+    h.runtime.setPetHidden(false);
+    assert.equal(notifiedBeforeShow, true);
+  });
+});
+
 describe("manual show intent hook (#935 override latch)", () => {
   it("setPetHidden(false) reports intent even when it is a visible no-op", () => {
     const notes = [];
@@ -4231,6 +5224,75 @@ describe("manual show intent hook (#935 override latch)", () => {
 });
 
 describe("stranded drag-lock release (#997 / #998)", () => {
+  it("applies a quick Windows drop once, including when all cursor samples were identical", () => {
+    for (const withFrame of [false, true]) {
+      const { runtime } = createRuntime();
+      const start = runtime.getPetWindowBounds();
+      runtime.setDragLocked(true);
+      runtime.beginDragSnapshot();
+      if (withFrame) runtime.moveWindowForDrag();
+      runtime.setDragLocked(false, { x: 44, y: 16 });
+      runtime.setDragLocked(false, { x: 90, y: 50 });
+      assert.deepEqual(runtime.getPetWindowBounds(), { ...start, x: start.x + 44, y: start.y + 16 });
+    }
+  });
+
+  it("keeps quick Windows drops when fractional scaling rounds the initial bounds", () => {
+    const effectivePixelSize = { width: 206, height: 206 };
+    for (const liveSize of [{ width: 206, height: 207 }, { width: 207, height: 206 }]) {
+      for (const withFrame of [false, true]) {
+        const start = { x: 200, y: 101, ...liveSize };
+        const { runtime } = createRuntime({ renderWin: makeWindow(start), effectivePixelSize });
+        runtime.setDragLocked(true);
+        runtime.beginDragSnapshot();
+        if (withFrame) runtime.moveWindowForDrag();
+        assert.deepEqual(runtime.getPetWindowBounds(), start);
+        runtime.setDragLocked(false, { x: -60, y: 0 });
+        assert.deepEqual(runtime.getPetWindowBounds(), { x: 140, y: 101, ...effectivePixelSize });
+      }
+    }
+  });
+
+  it("preserves a real one-DIP resize even when it restores the configured size", () => {
+    const effectivePixelSize = { width: 206, height: 206 };
+    for (const [from, to] of [[207, 206], [206, 207]]) {
+      for (const withFrame of [false, true]) {
+        const resized = { x: 200, y: 101, width: 206, height: to };
+        const renderWin = makeWindow({ ...resized, height: from });
+        const { runtime } = createRuntime({ renderWin, effectivePixelSize });
+        runtime.setDragLocked(true);
+        runtime.beginDragSnapshot();
+        renderWin.setBounds(resized);
+        if (withFrame) runtime.moveWindowForDrag();
+        runtime.setDragLocked(false, { x: -60, y: 0 });
+        assert.deepEqual(runtime.getPetWindowBounds(), resized);
+      }
+    }
+  });
+
+  it("keeps sampled motion, external placement and invalid drops out of the fallback", () => {
+    for (const kind of ["moved", "returned", "relocated", "resized", "invalid", "non-Windows", "cancel"]) {
+      const cursor = { x: 130, y: 100 };
+      const { runtime } = createRuntime({ cursor: () => ({ ...cursor }), isWin: kind !== "non-Windows" });
+      runtime.setDragLocked(true);
+      runtime.beginDragSnapshot();
+      if (kind === "moved" || kind === "returned") {
+        cursor.x += 10;
+        runtime.moveWindowForDrag();
+        if (kind === "returned") {
+          cursor.x -= 10;
+          runtime.moveWindowForDrag();
+        }
+      }
+      if (kind === "relocated") runtime.applyPetWindowBounds({ ...runtime.getPetWindowBounds(), x: 230 });
+      if (kind === "resized") runtime.applyPetWindowBounds({ ...runtime.getPetWindowBounds(), width: 140 });
+      const expected = runtime.getPetWindowBounds();
+      const delta = kind === "invalid" ? { x: NaN, y: 8 } : { x: 42, y: 32 };
+      runtime.setDragLocked(false, kind === "cancel" ? undefined : delta);
+      assert.deepEqual(runtime.getPetWindowBounds(), expected, kind);
+    }
+  });
+
   it("fires the onStrandedDragLockReleased hook on every real release", () => {
     const released = [];
     const harness = createRuntime({
@@ -4254,6 +5316,73 @@ describe("stranded drag-lock release (#997 / #998)", () => {
     harness.runtime.setDragLocked(true);
     harness.runtime.setDragLocked(false);
     assert.deepStrictEqual(released, ["hook", "hook"], "normal drag end must not fire it");
+  });
+
+  it("releaseStrandedDragLock passes the drag id through to the release hook", () => {
+    const received = [];
+    const harness = createRuntime({
+      onStrandedDragLockReleased: (dragId) => received.push(dragId),
+    });
+    harness.runtime.setDragLocked(true);
+    harness.runtime.releaseStrandedDragLock(41);
+    harness.runtime.setDragLocked(true);
+    harness.runtime.releaseStrandedDragLock();
+    assert.deepStrictEqual(received, [41, undefined]);
+  });
+
+  it("only a release that opts in finishes the gesture: user-invoked releases never do", () => {
+    const received = [];
+    const harness = createRuntime({
+      onStrandedDragLockReleased: (dragId, options) => received.push([dragId, { ...options }]),
+    });
+    for (const userInvoked of [
+      () => harness.runtime.bringPetToPrimaryDisplay(),
+      () => harness.runtime.setPetHidden(true),
+      () => harness.runtime.releaseStrandedDragLock(41),
+    ]) {
+      harness.runtime.setDragLocked(true);
+      userInvoked();
+    }
+    harness.runtime.setDragLocked(true);
+    harness.runtime.releaseStrandedDragLock(42, { finishGesture: true, documentReplaced: true });
+    assert.deepStrictEqual(received.slice(0, 3).map(([, options]) => options), [
+      { finishGesture: false, documentReplaced: false },
+      { finishGesture: false, documentReplaced: false },
+      { finishGesture: false, documentReplaced: false },
+    ]);
+    assert.deepStrictEqual(received[3], [42, { finishGesture: true, documentReplaced: true }]);
+  });
+
+  it("a drag that returns to its start point still followed the cursor and counts as motion (#1469)", () => {
+    const cursor = { x: 130, y: 100 };
+    const { runtime } = createRuntime({ cursor: () => ({ ...cursor }) });
+    runtime.setDragLocked(true);
+    runtime.beginDragSnapshot();
+    const start = runtime.getPetWindowBounds();
+
+    cursor.x += 10;
+    runtime.moveWindowForDrag();
+    assert.deepEqual(runtime.getPetWindowBounds(), { ...start, x: start.x + 10 });
+
+    cursor.x -= 10;
+    runtime.moveWindowForDrag();
+    assert.deepEqual(runtime.getPetWindowBounds(), start, "the pet must follow the cursor back");
+
+    // The live samples already placed the pet, so the release delta is not
+    // applied on top even though the cursor is back where it started.
+    runtime.setDragLocked(false, { x: 42, y: 32 });
+    assert.deepEqual(runtime.getPetWindowBounds(), start);
+  });
+
+  it("a release delta that arrives without the lock does not move the pet (#1469)", () => {
+    const { runtime } = createRuntime();
+    runtime.setDragLocked(true);
+    runtime.beginDragSnapshot();
+    // The lock is gone while its snapshot is still around.
+    runtime.setDragLocked(false);
+    const start = runtime.getPetWindowBounds();
+    runtime.setDragLocked(false, { x: 44, y: 16 });
+    assert.deepEqual(runtime.getPetWindowBounds(), start);
   });
 
   it("bringPetToPrimaryDisplay releases a stranded lock so the input window follows", () => {
@@ -4349,5 +5478,120 @@ describe("pet-window theme config transport", () => {
     assert.ok(!source.includes('"--theme-config=" +'));
     assert.ok(!source.includes('"--hit-theme-config=" +'));
     assert.ok(source.includes("32,767"));
+  });
+});
+
+describe("#1275: non-topmost Mac pet visibility preserves Space membership", () => {
+  for (const setter of ["setPetHidden", "setFullscreenAutoHidden"]) {
+    it(`#1275: Mac with topmost off uses only opacity for ${setter} and restores input`, () => {
+      const h = createRuntime({
+        isWin: false,
+        isMac: true,
+        isLinux: false,
+        getAlwaysOnTop: () => false,
+      });
+
+      h.runtime[setter](true);
+      assert.equal(h.runtime.isPetEffectivelyHidden(), true);
+      assert.deepEqual(h.renderWin.calls, [["setOpacity", 0]]);
+      assert.deepEqual(h.hitWin.calls, [["setIgnoreMouseEvents", true]]);
+
+      h.renderWin.calls.length = 0;
+      h.hitWin.calls.length = 0;
+      h.runtime[setter](false);
+      assert.equal(h.runtime.isPetEffectivelyHidden(), false);
+      assert.deepEqual(h.renderWin.calls, [["setOpacity", 1]]);
+      assert.deepEqual(h.hitWin.calls, [["setIgnoreMouseEvents", false]]);
+    });
+
+    for (const platform of ["darwin", "win32"]) {
+      it(`#1275: ${platform} with topmost ${platform === "darwin" ? "on" : "off"} keeps hide/show for ${setter}`, () => {
+        const h = createRuntime({
+          isWin: platform === "win32",
+          isMac: platform === "darwin",
+          isLinux: false,
+          getAlwaysOnTop: () => platform === "darwin",
+        });
+
+        h.runtime[setter](true);
+        assert.deepEqual(h.renderWin.calls, [["hide"]]);
+        assert.deepEqual(h.hitWin.calls, [["hide"], ["setIgnoreMouseEvents", true]]);
+
+        h.renderWin.calls.length = 0;
+        h.hitWin.calls.length = 0;
+        h.runtime[setter](false);
+        assert.deepEqual(h.renderWin.calls, [["showInactive"]]);
+        assert.deepEqual(h.hitWin.calls, [["showInactive"], ["setIgnoreMouseEvents", false]]);
+      });
+    }
+
+    it(`#1275: bring-to-primary clears ${setter} before restoring the non-topmost Mac pet`, () => {
+      const h = createRuntime({
+        isWin: false,
+        isMac: true,
+        isLinux: false,
+        getAlwaysOnTop: () => false,
+      });
+      h.runtime[setter](true);
+      h.renderWin.calls.length = 0;
+      const hiddenAtOpacityWrites = [];
+      const setOpacity = h.renderWin.setOpacity;
+      h.renderWin.setOpacity = (value) => {
+        hiddenAtOpacityWrites.push(h.runtime.isPetEffectivelyHidden());
+        setOpacity(value);
+      };
+
+      h.runtime.bringPetToPrimaryDisplay();
+
+      assert.equal(h.runtime.isPetEffectivelyHidden(), false);
+      assert.deepEqual(hiddenAtOpacityWrites, [false]);
+      assert.deepEqual(
+        h.renderWin.calls.filter(([name]) => ["hide", "showInactive", "setOpacity"].includes(name)),
+        [["setOpacity", 1]],
+      );
+      assert.ok(!h.hitWin.calls.some(([name]) => name === "hide" || name === "showInactive"));
+    });
+  }
+
+  it("#1275: stacked manual and fullscreen hides restore opacity and input only after both clear", () => {
+    const h = createRuntime({
+      isWin: false,
+      isMac: true,
+      isLinux: false,
+      getAlwaysOnTop: () => false,
+    });
+    h.runtime.setFullscreenAutoHidden(true);
+    h.runtime.setPetHidden(true);
+    h.runtime.setFullscreenAutoHidden(false);
+    assert.equal(h.runtime.isPetEffectivelyHidden(), true);
+    assert.deepEqual(h.renderWin.calls, [["setOpacity", 0]]);
+    assert.deepEqual(h.hitWin.calls, [["setIgnoreMouseEvents", true]]);
+
+    h.runtime.setPetHidden(false);
+    assert.deepEqual(h.renderWin.calls, [["setOpacity", 0], ["setOpacity", 1]]);
+    assert.deepEqual(h.hitWin.calls, [["setIgnoreMouseEvents", true], ["setIgnoreMouseEvents", false]]);
+  });
+
+  it("#1275: recovery leaves a hidden non-topmost Mac pet transparent", () => {
+    for (const setter of ["setPetHidden", "setFullscreenAutoHidden"]) {
+      const inspector = makeCloakInspector({ flag: 1 });
+      const h = createRuntime({
+        isWin: false,
+        isMac: true,
+        isLinux: false,
+        getAlwaysOnTop: () => false,
+        cloakInspector: inspector,
+      });
+      h.runtime[setter](true);
+      h.renderWin.calls.length = 0;
+      h.hitWin.calls.length = 0;
+
+      assert.equal(h.runtime.recoverIfCloaked(), "hidden");
+      assert.equal(h.runtime.recoverVisiblePetAfterRendererLoad(), "unsupported");
+      assert.deepEqual(inspector.calls, []);
+      assert.deepEqual(h.renderWin.calls, []);
+      assert.deepEqual(h.hitWin.calls, []);
+      assert.equal(h.runtime.isPetEffectivelyHidden(), true);
+    }
   });
 });

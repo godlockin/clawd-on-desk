@@ -62,6 +62,13 @@ function createHarness(overrides = {}) {
     mainFrame: dashboardMainFrame,
     isDestroyed: () => false,
   };
+  const statusBadgeMainFrame = {
+    url: pathToFileURL(path.join(__dirname, "..", "src", "session-status-badge.html")).toString(),
+  };
+  const statusBadgeWebContents = {
+    mainFrame: statusBadgeMainFrame,
+    isDestroyed: () => false,
+  };
   // A supported-platform quick mode by default, so the shared channel set
   // reflects a darwin/win32 install.
   const quickMode = {
@@ -96,6 +103,8 @@ function createHarness(overrides = {}) {
     setSessionHudPinned: overrides.setSessionHudPinned || ((value) => {
       calls.push(["setSessionHudPinned", value]);
     }),
+    getSessionStatusBadgeWebContents: overrides.getSessionStatusBadgeWebContents
+      || (() => statusBadgeWebContents),
     ackSessionCompletion: overrides.ackSessionCompletion || ((sessionId) => {
       calls.push(["ackSessionCompletion", sessionId]);
       return true;
@@ -120,6 +129,7 @@ function createHarness(overrides = {}) {
       calls.push(["resumeSessionFromHistory", payload]);
       return { status: "ok" };
     }),
+    ...(overrides.openSessionInTerminal ? { openSessionInTerminal: overrides.openSessionInTerminal } : {}),
     getDashboardWebContents: overrides.getDashboardWebContents
       || (() => dashboardWebContents),
     quickMode: Object.prototype.hasOwnProperty.call(overrides, "quickMode")
@@ -144,6 +154,10 @@ function createHarness(overrides = {}) {
     trustedDashboardEvent: {
       sender: dashboardWebContents,
       senderFrame: dashboardMainFrame,
+    },
+    trustedStatusBadgeEvent: {
+      sender: statusBadgeWebContents,
+      senderFrame: statusBadgeMainFrame,
     },
   };
 }
@@ -170,6 +184,7 @@ test("session IPC registers owned channels and disposes them", () => {
     "dashboard:set-session-automation",
     "session-hud:get-i18n",
     "session-hud:open-session-folder",
+    "session-status-badge:open-dashboard",
     "session:ack-completion",
   ]);
   assert.deepStrictEqual([...ipcMain.listeners.keys()].sort(), [
@@ -198,6 +213,24 @@ test("an unsupported platform never registers the keyboard-mode channels", () =>
   assert.ok(ipcMain.handlers.has("dashboard:get-snapshot"));
   assert.ok(ipcMain.handlers.has("dashboard:get-kimi-quota-status"));
   assert.ok(ipcMain.listeners.has("dashboard:focus-session"));
+});
+
+test("attach IPC is restricted to the owned Dashboard main frame and a session ID", async () => {
+  const called = [];
+  const {ipcMain, trustedDashboardEvent, runtime} = createHarness({
+    openSessionInTerminal: id => { called.push(id); return {status:"ok"}; },
+  });
+  const channel = "dashboard:open-session-terminal";
+  assert.deepStrictEqual(await ipcMain.invokeFrom(trustedDashboardEvent, channel, "s"), {status:"ok"});
+  for (const event of [{sender:{}}, {sender:trustedDashboardEvent.sender,senderFrame:{...trustedDashboardEvent.senderFrame}},
+    {sender:trustedDashboardEvent.sender}]) {
+    assert.strictEqual((await ipcMain.invokeFrom(event,channel,"s")).reason,"untrusted-dashboard-sender");
+  }
+  for (const args of [[{sessionId:"s",url:"http://localhost/"}], ["s","command"], [""], [null]]) {
+    assert.strictEqual((await ipcMain.invokeFrom(trustedDashboardEvent, channel,...args)).status,"invalid");
+  }
+  assert.deepStrictEqual(called,["s"]);
+  runtime.dispose(); assert.strictEqual(ipcMain.handlers.has(channel),false);
 });
 
 test("keyword-mode channels reach the owner only from the trusted page", async () => {
@@ -282,6 +315,31 @@ test("session IPC delegates dashboard and HUD behavior", async () => {
     ["openSessionFolder", "folder-session"],
     ["openSessionFolder", "hud-folder-session"],
   ]);
+});
+
+test("attention marker opens Dashboard only for its own main frame without acknowledging sessions", async () => {
+  const { ipcMain, calls, trustedStatusBadgeEvent } = createHarness();
+  assert.deepStrictEqual(
+    await ipcMain.invokeFrom(
+      trustedStatusBadgeEvent,
+      "session-status-badge:open-dashboard"
+    ),
+    { status: "ok" }
+  );
+  for (const event of [
+    { sender: {}, senderFrame: trustedStatusBadgeEvent.senderFrame },
+    { sender: trustedStatusBadgeEvent.sender },
+    {
+      sender: trustedStatusBadgeEvent.sender,
+      senderFrame: { ...trustedStatusBadgeEvent.senderFrame },
+    },
+  ]) {
+    assert.deepStrictEqual(
+      await ipcMain.invokeFrom(event, "session-status-badge:open-dashboard"),
+      { status: "error", reason: "untrusted-status-badge-sender" }
+    );
+  }
+  assert.deepStrictEqual(calls, [["showDashboard", { source: "status-badge" }]]);
 });
 
 test("dashboard and HUD open-folder IPC accept only a sessionId string", async () => {
