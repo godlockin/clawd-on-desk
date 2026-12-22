@@ -3,8 +3,11 @@
 const { BrowserWindow, screen } = require("electron");
 const path = require("path");
 const { keepOutOfTaskbar } = require("./taskbar");
+const { hasTaggedFallbackRow } = require("./session-hud-tagged-fallback");
 const { clampTextScale, scaleHeight, applyZoomToWindow } = require("./text-scale");
 const ringGeom = require("./quota-ring-geometry");
+const statusSummary = require("./session-status-summary");
+const statusBadgeGeom = require("./session-status-badge-geometry");
 
 const isLinux = process.platform === "linux";
 const isMac = process.platform === "darwin";
@@ -17,6 +20,9 @@ const HUD_WIDTH_LABELS = 320;
 const HUD_WIDTH_LABELS_COMPACT = 260;
 const HUD_CONTEXT_USAGE_WIDTH_BUMP = 36;
 const HUD_LABELS_ONLY_WIDTH_TRIM = 36;
+// Room for a visible folder ellipsis, the preserved separator and a ten-digit
+// tag alongside status/context chips, folder actions and the pin.
+const HUD_TAGGED_FALLBACK_WIDTH_BUMP = 72;
 const HUD_ROW_HEIGHT = 28;
 const HUD_MAX_EXPANDED_ROWS = 3;
 const HUD_MAX_EXPANDED_ROWS_LABELS = 5;
@@ -38,6 +44,12 @@ const AUTO_HIDE_POLL_MS = 200;
 const HIDE_GRACE_MS = 500;
 const HIDDEN_WINDOW_DESTROY_MS = 30000;
 const HUD_WIDTH_GROWTH_RATIO = 0.4;
+const STATUS_BADGE_OPEN_MS = 4000;
+const STATUS_BADGE_FOLD_MS = 300;
+
+function badgeClock() {
+  return performance.now();
+}
 
 function clampToWorkArea(value, min, max) {
   if (max < min) return min;
@@ -53,7 +65,8 @@ function isScreenRect(rect) {
 }
 
 function isHudSession(session) {
-  return !!session && !session.headless && session.state !== "sleeping" && !session.hiddenFromHud;
+  return !!session && !session.headless && session.state !== "sleeping"
+    && !session.hiddenFromHud && !session.hudHiddenByPreference;
 }
 
 function snapshotHasVisibleSessions(snapshot) {
@@ -69,6 +82,7 @@ function evaluateBaseEligible({
   miniTransitioning,
   showQuota,
   hiddenQuotaProviders,
+  shownQuotaProviders,
 }) {
   if (!snapshot) return false;
   if (petHidden) return false;
@@ -79,7 +93,7 @@ function evaluateBaseEligible({
   // still be checked ("a remote's quota before starting work") even with the
   // Session HUD turned off.
   const hudEligible = sessionHudEnabled !== false && snapshotHasVisibleSessions(snapshot);
-  const ringEligible = countQuotaCoins(snapshot, showQuota, hiddenQuotaProviders) > 0;
+  const ringEligible = countQuotaCoins(snapshot, showQuota, hiddenQuotaProviders, shownQuotaProviders) > 0;
   return hudEligible || ringEligible;
 }
 
@@ -92,13 +106,23 @@ function pointInExpandedRect(point, rect, pad) {
     && point.y <= rect.bottom + p;
 }
 
-function computeAutoHideHotZone({ petHitRect, expectedHudContentBounds, expectedRingContentBounds, pad }) {
+function computeAutoHideHotZone({
+  petHitRect,
+  expectedHudContentBounds,
+  expectedRingContentBounds,
+  expectedStatusBadgeContentBounds,
+  pad,
+}) {
   const rects = [];
   if (isScreenRect(petHitRect)) rects.push(petHitRect);
-  // Both the HUD (below the pet) and the quota ring (beside the pet) are part
-  // of the hot zone: the cursor moving from the pet onto either one must keep
-  // the whole floating UI alive.
-  for (const r of [expectedHudContentBounds, expectedRingContentBounds]) {
+  // The expanded HUD, attention marker, and quota ring all belong to
+  // the pet's interactive surface. Moving onto any of them keeps a revealed
+  // list alive.
+  for (const r of [
+    expectedHudContentBounds,
+    expectedRingContentBounds,
+    expectedStatusBadgeContentBounds,
+  ]) {
     if (!r) continue;
     if (Number.isFinite(r.x) && Number.isFinite(r.y)
         && Number.isFinite(r.width) && Number.isFinite(r.height)
@@ -119,6 +143,18 @@ function pointInHotZone(point, hotZone) {
   return false;
 }
 
+function evaluateStatusBadgeEligible({
+  kind,
+  enabled,
+  petHidden,
+  miniMode,
+  miniTransitioning,
+}) {
+  if (enabled !== true) return false;
+  if (petHidden || miniMode || miniTransitioning) return false;
+  return kind === "attention" || kind === "done";
+}
+
 function evaluateShouldShow({
   snapshot,
   sessionHudEnabled,
@@ -132,6 +168,8 @@ function evaluateShouldShow({
   miniMode,
   miniTransitioning,
   showQuota,
+  hiddenQuotaProviders,
+  shownQuotaProviders,
 }) {
   const baseEligible = evaluateBaseEligible({
     snapshot,
@@ -140,6 +178,8 @@ function evaluateShouldShow({
     miniMode,
     miniTransitioning,
     showQuota,
+    hiddenQuotaProviders,
+    shownQuotaProviders,
   });
   if (!baseEligible) return { show: false, nextHoldUntil: 0 };
   if (sessionHudPinned === true) return { show: true, nextHoldUntil: 0 };
@@ -178,14 +218,24 @@ function computeHudLayout(snapshot, options = {}) {
   return { expanded, folded, rowCount };
 }
 
+// A tagged fallback row renders "<label> · <tag>"; the HUD window needs extra
+// width for those rows or the tag/status label collides with the pin. The
+// predicate is the SHARED one the renderer renders the row with — every
+// session carries a displaySessionTag, so checking that field alone would
+// widen every HUD for every user.
+function layoutHasTaggedFallback(layout) {
+  if (!layout) return false;
+  return hasTaggedFallbackRow([...(layout.expanded || []), ...(layout.folded || [])]);
+}
+
 // One coin per (source, provider) with drawable quota. The pet-attached quota
 // ring lives in its OWN window (quota-ring.html), sized and placed by
 // quota-ring-geometry; the HUD no longer carries a quota strip. Here we only
 // need the count — quota alone can keep the pet's floating UI up (the "check a
 // remote's quota before starting work" moment), and the ring window is sized
 // from it.
-function countQuotaCoins(snapshot, showQuota, hiddenQuotaProviders) {
-  return ringGeom.countQuotaCoins(snapshot, showQuota, hiddenQuotaProviders);
+function countQuotaCoins(snapshot, showQuota, hiddenQuotaProviders, shownQuotaProviders) {
+  return ringGeom.countQuotaCoins(snapshot, showQuota, hiddenQuotaProviders, shownQuotaProviders);
 }
 
 function computeHudHeight(rowCount) {
@@ -198,9 +248,12 @@ function computeHudReservedOffset(cardHeight) {
   return HUD_PET_GAP + h + HUD_WINDOW_SHELL.bottom + BUBBLE_GAP;
 }
 
-function getHudWidthScale(scale) {
+function getHudWidthScale(scale, hasTaggedFallback = false) {
   const s = clampTextScale(scale);
-  if (s <= 1) return s;
+  // Tags, chips and actions all retain their intrinsic widths. Preserve their
+  // CSS viewport as text grows; the ordinary compact-width curve can only
+  // reclaim room from a title that is allowed to shrink without a fixed tag.
+  if (s <= 1 || hasTaggedFallback) return s;
   return 1 + (s - 1) * HUD_WIDTH_GROWTH_RATIO;
 }
 
@@ -279,14 +332,22 @@ function computeSessionHudBounds({ hitRect, anchorRect, workArea, width = HUD_WI
   };
 }
 
-function getHudWidth(showElapsed = true, showStateLabels = true, showContextUsage = false) {
+function getHudWidth(showElapsed = true, showStateLabels = true, showContextUsage = false, hasTaggedFallback = false) {
   const base = showStateLabels === false
     ? (showElapsed === false ? HUD_WIDTH_COMPACT : HUD_WIDTH)
     : (showElapsed === false ? HUD_WIDTH_LABELS_COMPACT : HUD_WIDTH_LABELS);
+  let width;
   if (showStateLabels !== false && showContextUsage !== true) {
-    return Math.max(HUD_WIDTH_COMPACT, base - HUD_LABELS_ONLY_WIDTH_TRIM);
+    width = Math.max(HUD_WIDTH_COMPACT, base - HUD_LABELS_ONLY_WIDTH_TRIM);
+  } else {
+    width = showContextUsage === true ? base + HUD_CONTEXT_USAGE_WIDTH_BUMP : base;
   }
-  return showContextUsage === true ? base + HUD_CONTEXT_USAGE_WIDTH_BUMP : base;
+  // A tagged fallback row appends " · <tag>" to the title. The tag stays at
+  // its intrinsic width while the folder label ellipsizes, so the narrow
+  // label-only widths (notably showElapsed=false) no longer fit tag + status
+  // label + pin side by side. Widen the window for those rows instead of
+  // letting the row overflow under the pin.
+  return hasTaggedFallback ? width + HUD_TAGGED_FALLBACK_WIDTH_BUMP : width;
 }
 
 function deferMacFloatingVisibility(ctx, win) {
@@ -308,18 +369,27 @@ module.exports = function initSessionHud(ctx) {
   let latestSnapshot = null;
   let hudFlippedAbove = false;
   let lastReservedOffset = 0;
-  const hiddenDestroyTimers = { hud: null, ring: null };
+  let statusBadgeWasVisible = false;
+  const hiddenDestroyTimers = { hud: null, ring: null, badge: null };
   // Pet-attached quota ring — a sibling floating window (quota-ring.html) that
   // shares this module's reveal / pin / grace / hot-zone lifecycle. The HUD now
   // shows sessions only; the ring shows account quota beside the pet.
   let ringWindow = null;
   let ringDidFinishLoad = false;
   let ringSide = "left";
+  // View state survives low-power renderer reclamation, only in this process.
+  let statusBadgeWindow = null;
+  let statusBadgeDidFinishLoad = false;
+  let statusBadgeLastSnapshot = null;
+  let statusBadgeWidth = null;
+  let statusBadgeTimer = null;
+  const attention = statusSummary.createAttentionTracker();
 
   function getTextScale() {
     return clampTextScale(typeof ctx.getTextScale === "function" ? ctx.getTextScale() : 1);
   }
   let lastHudHeight = HUD_ROW_HEIGHT;
+  let lastHudLayout = null;
   let pollTimer = null;
   let clickRevealed = false;
   let visibleHoldUntil = 0;
@@ -347,6 +417,17 @@ module.exports = function initSessionHud(ctx) {
       miniTransitioning: getMiniTransitioning(),
       showQuota: ctx.sessionHudShowQuota !== false,
       hiddenQuotaProviders: ctx.quotaRingHiddenProviders,
+      shownQuotaProviders: ctx.quotaRingShownProviders,
+    });
+  }
+
+  function statusBadgeEligible() {
+    return evaluateStatusBadgeEligible({
+      kind: attention.current(),
+      enabled: ctx.sessionStatusBadgeEnabled,
+      petHidden: ctx.petHidden,
+      miniMode: getMiniMode(),
+      miniTransitioning: getMiniTransitioning(),
     });
   }
 
@@ -362,10 +443,8 @@ module.exports = function initSessionHud(ctx) {
     return clickRevealed === true;
   }
 
-  function collectRingAvoidRects(hudContentBounds) {
+  function collectBubbleAvoidRects() {
     const rects = [];
-    if (hudContentBounds) rects.push(hudContentBounds);
-
     if (typeof ctx.getPermissionBubbleBounds === "function") {
       try {
         const permissionBounds = ctx.getPermissionBubbleBounds();
@@ -387,6 +466,39 @@ module.exports = function initSessionHud(ctx) {
     return rects;
   }
 
+  function collectRingAvoidRects(hudContentBounds, statusBadgeContentBounds) {
+    const rects = [];
+    if (hudContentBounds) rects.push(hudContentBounds);
+    if (statusBadgeContentBounds) rects.push(statusBadgeContentBounds);
+    rects.push(...collectBubbleAvoidRects());
+    return rects;
+  }
+
+  function statusBadgeOverlapsBubble(bounds) {
+    if (!bounds) return false;
+    for (const rect of collectBubbleAvoidRects()) {
+      if (!rect
+          || !Number.isFinite(rect.x)
+          || !Number.isFinite(rect.y)
+          || !Number.isFinite(rect.width)
+          || !Number.isFinite(rect.height)) continue;
+      if (bounds.x < rect.x + rect.width
+          && bounds.x + bounds.width > rect.x
+          && bounds.y < rect.y + rect.height
+          && bounds.y + bounds.height > rect.y) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Only the marker follows the body box; the HUD and the quota ring keep the
+  // stable margin-box anchor. Themes without a body box fall back inside the
+  // marker geometry module.
+  function getPetBodyRect(petBounds) {
+    return typeof ctx.getPetBodyRect === "function" ? ctx.getPetBodyRect(petBounds) : null;
+  }
+
   function computeExpectedHudContentBounds(snapshot, scale = getTextScale()) {
     if (!ctx.win || ctx.win.isDestroyed()) return null;
     const petBounds = typeof ctx.getPetWindowBounds === "function" ? ctx.getPetWindowBounds() : null;
@@ -402,12 +514,16 @@ module.exports = function initSessionHud(ctx) {
     const workArea = typeof ctx.getNearestWorkArea === "function"
       ? ctx.getNearestWorkArea(cx, cy)
       : { x: 0, y: 0, width: 1280, height: 800 };
+    const hasTaggedFallback = layoutHasTaggedFallback(
+      computeHudLayout(snapshot, { showStateLabels: ctx.sessionHudShowStateLabels !== false })
+    );
     const width = getHudWidth(
       ctx.sessionHudShowElapsed !== false,
       ctx.sessionHudShowStateLabels !== false,
-      ctx.sessionHudShowContextUsage !== false
+      ctx.sessionHudShowContextUsage !== false,
+      hasTaggedFallback
     );
-    const widthScale = getHudWidthScale(scale);
+    const widthScale = getHudWidthScale(scale, hasTaggedFallback);
     // Must carry the SAME scale the visible HUD was laid out with — an
     // unscaled expectation makes the auto-hide hot zone smaller than the
     // real window, so the cursor "leaves" while still visually over it.
@@ -420,7 +536,16 @@ module.exports = function initSessionHud(ctx) {
       const computed = computeSessionHudBounds({ hitRect, anchorRect, workArea, width, height, scale, widthScale });
       contentBounds = computed && computed.contentBounds;
     }
-    const coinCount = countQuotaCoins(snapshot, ctx.sessionHudShowQuota !== false, ctx.quotaRingHiddenProviders);
+    const badge = statusBadgeEligible()
+      ? computeStatusBadgeBounds(scale)
+      : null;
+    const statusBadgeContentBounds = badge && badge.contentBounds;
+    const coinCount = countQuotaCoins(
+      snapshot,
+      ctx.sessionHudShowQuota !== false,
+      ctx.quotaRingHiddenProviders,
+      ctx.quotaRingShownProviders
+    );
     const ring = coinCount > 0
       ? ringGeom.computeQuotaRingBounds({
         hitRect,
@@ -428,10 +553,15 @@ module.exports = function initSessionHud(ctx) {
         workArea,
         coinCount,
         scale,
-        avoidRects: collectRingAvoidRects(contentBounds),
+        avoidRects: collectRingAvoidRects(contentBounds, statusBadgeContentBounds),
       })
       : null;
-    return { hitRect, contentBounds, ringContentBounds: ring && ring.contentBounds };
+    return {
+      hitRect,
+      contentBounds,
+      statusBadgeContentBounds,
+      ringContentBounds: ring && ring.contentBounds,
+    };
   }
 
   function evaluateAutoHideCursorNow({ syncOnChange = true } = {}) {
@@ -455,6 +585,7 @@ module.exports = function initSessionHud(ctx) {
         petHitRect: expected && expected.hitRect,
         expectedHudContentBounds: expected && expected.contentBounds,
         expectedRingContentBounds: expected && expected.ringContentBounds,
+        expectedStatusBadgeContentBounds: expected && expected.statusBadgeContentBounds,
         pad: Math.round(HOT_ZONE_PAD * scale),
       });
       inHotZone = pointInHotZone(cursor, hotZone);
@@ -474,6 +605,7 @@ module.exports = function initSessionHud(ctx) {
       miniTransitioning: getMiniTransitioning(),
       showQuota: ctx.sessionHudShowQuota !== false,
       hiddenQuotaProviders: ctx.quotaRingHiddenProviders,
+      shownQuotaProviders: ctx.quotaRingShownProviders,
     });
     visibleHoldUntil = result.nextHoldUntil;
     // In revealed state, poll detecting !show means user moved away past grace.
@@ -521,11 +653,13 @@ module.exports = function initSessionHud(ctx) {
   }
 
   function managedWindow(kind) {
-    return kind === "ring" ? ringWindow : hudWindow;
+    if (kind === "ring") return ringWindow;
+    if (kind === "badge") return statusBadgeWindow;
+    return hudWindow;
   }
 
   function cancelHiddenDestroy(kind) {
-    const kinds = kind ? [kind] : ["hud", "ring"];
+    const kinds = kind ? [kind] : ["hud", "ring", "badge"];
     for (const key of kinds) {
       const timer = hiddenDestroyTimers[key];
       if (!timer) continue;
@@ -620,6 +754,7 @@ module.exports = function initSessionHud(ctx) {
     hudWindow.webContents.send("session-hud:session-snapshot", {
       ...snapshot,
       hudShowStateLabels: ctx.sessionHudShowStateLabels !== false,
+      hudStateLabelStyle: ctx.sessionHudStateLabelStyle,
       hudShowElapsed: ctx.sessionHudShowElapsed !== false,
       hudShowContextUsage: ctx.sessionHudShowContextUsage !== false,
       hudShowQuota: ctx.sessionHudShowQuota !== false,
@@ -638,6 +773,252 @@ module.exports = function initSessionHud(ctx) {
         && ringWindow.webContents && !ringWindow.webContents.isDestroyed()) {
       ringWindow.webContents.send("quota-ring:lang-change", payload);
     }
+    // A marker window can outlive its preference (default mode keeps hidden
+    // renderers warm). Once the preference is off it must receive no IPC.
+    if (ctx.sessionStatusBadgeEnabled
+        && statusBadgeWindow && !statusBadgeWindow.isDestroyed() && statusBadgeDidFinishLoad
+        && statusBadgeWindow.webContents && !statusBadgeWindow.webContents.isDestroyed()) {
+      statusBadgeWindow.webContents.send("session-hud:lang-change", payload);
+    }
+  }
+
+  // While folding, the page plays its collapse animation in the still-wide window.
+  function statusBadgeStage(since, now) {
+    const openUntil = since + STATUS_BADGE_OPEN_MS;
+    const foldedAt = openUntil + STATUS_BADGE_FOLD_MS;
+    if (now < openUntil) return { stage: "open", nextStageAt: openUntil };
+    if (now < foldedAt) return { stage: "folding", nextStageAt: foldedAt };
+    return { stage: "small", nextStageAt: null };
+  }
+
+  function resolveStatusBadge() {
+    if (attention.current() === "attention") return { kind: "attention" };
+    const done = attention.latestDone();
+    if (!done) return null;
+    return { kind: "done", done, ...statusBadgeStage(done.since, badgeClock()) };
+  }
+
+  function statusBadgeDonePayload(done, expanded, side) {
+    return {
+      kind: "done",
+      agentName: done.agentName || "",
+      iconUrl: done.iconUrl || null,
+      expanded,
+      side,
+    };
+  }
+
+  function sendStatusBadgeSnapshot(payload) {
+    if (!ctx.sessionStatusBadgeEnabled) return;
+    if (!statusBadgeWindow || statusBadgeWindow.isDestroyed() || !statusBadgeDidFinishLoad) return;
+    const contents = statusBadgeWindow.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    const serialized = JSON.stringify(payload);
+    if (serialized === statusBadgeLastSnapshot) return;
+    contents.send("session-status-badge:snapshot", payload);
+    statusBadgeLastSnapshot = serialized;
+  }
+
+  function clearStatusBadgeTimer() {
+    if (!statusBadgeTimer) return;
+    clearTimeout(statusBadgeTimer);
+    statusBadgeTimer = null;
+  }
+
+  function scheduleStatusBadgeTimer(nextStageAt) {
+    clearStatusBadgeTimer();
+    if (!Number.isFinite(nextStageAt)) return;
+    statusBadgeTimer = setTimeout(() => {
+      statusBadgeTimer = null;
+      repositionSessionHud();
+    }, Math.max(0, nextStageAt - badgeClock()));
+  }
+
+  function ensureStatusBadge() {
+    cancelHiddenDestroy("badge");
+    if (statusBadgeWindow && !statusBadgeWindow.isDestroyed()) return statusBadgeWindow;
+    if (!ctx.win || ctx.win.isDestroyed()) return null;
+
+    statusBadgeDidFinishLoad = false;
+    const scale = getTextScale();
+    const content = statusBadgeGeom.computeStatusBadgeContentSize();
+    const shell = statusBadgeGeom.constants.STATUS_BADGE_SHELL;
+    statusBadgeWindow = new BrowserWindow({
+      parent: ctx.win,
+      width: Math.round(content.width * scale)
+        + Math.round(shell.left * scale)
+        + Math.round(shell.right * scale),
+      height: Math.round(content.height * scale)
+        + Math.round(shell.top * scale)
+        + Math.round(shell.bottom * scale),
+      show: false,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      alwaysOnTop: !isMac,
+      focusable: false,
+      hasShadow: false,
+      backgroundColor: "#00000000",
+      ...(isLinux ? { type: LINUX_WINDOW_TYPE } : {}),
+      ...(isMac ? { type: "panel" } : {}),
+      webPreferences: {
+        preload: path.join(__dirname, "preload-session-status-badge.js"),
+        nodeIntegration: false,
+        contextIsolation: true,
+      },
+    });
+    if (isWin) statusBadgeWindow.setAlwaysOnTop(true, WIN_TOPMOST_LEVEL);
+    if (typeof ctx.guardAlwaysOnTop === "function") ctx.guardAlwaysOnTop(statusBadgeWindow);
+    const created = statusBadgeWindow;
+    created.loadFile(path.join(__dirname, "session-status-badge.html"));
+    created.webContents.on("did-finish-load", () => {
+      if (created !== statusBadgeWindow || created.isDestroyed()) return;
+      statusBadgeDidFinishLoad = true;
+      // A reloaded page starts with an empty DOM, so resend the current state.
+      statusBadgeLastSnapshot = null;
+      applyZoomToWindow(statusBadgeWindow, getTextScale());
+      sendI18n();
+      syncSessionHud();
+    });
+    created.on("closed", () => {
+      if (created !== statusBadgeWindow) return;
+      cancelHiddenDestroy("badge");
+      clearStatusBadgeTimer();
+      statusBadgeWindow = null;
+      statusBadgeDidFinishLoad = false;
+      statusBadgeLastSnapshot = null;
+      notifyStatusBadgeVisibilityChanged();
+    });
+    return statusBadgeWindow;
+  }
+
+  function hideStatusBadge() {
+    clearStatusBadgeTimer();
+    statusBadgeLastSnapshot = null;
+    if (statusBadgeWindow && !statusBadgeWindow.isDestroyed()) statusBadgeWindow.hide();
+    notifyStatusBadgeVisibilityChanged();
+    scheduleHiddenDestroy("badge");
+  }
+
+  function showStatusBadge(win) {
+    if (!win || win.isDestroyed() || !statusBadgeDidFinishLoad) return;
+    cancelHiddenDestroy("badge");
+    if (!win.isVisible()) {
+      win.showInactive();
+      keepOutOfTaskbar(win);
+      if (isMac) deferMacFloatingVisibility(ctx, win);
+      else if (typeof ctx.reapplyMacVisibility === "function") ctx.reapplyMacVisibility();
+      notifyStatusBadgeVisibilityChanged();
+    }
+  }
+
+  function computeStatusBadgeBounds(scale = getTextScale()) {
+    if (!ctx.win || ctx.win.isDestroyed()) return null;
+    const petBounds = typeof ctx.getPetWindowBounds === "function" ? ctx.getPetWindowBounds() : null;
+    if (!petBounds) return null;
+    const hitRect = typeof ctx.getHitRectScreen === "function"
+      ? ctx.getHitRectScreen(petBounds)
+      : null;
+    const anchorRect = typeof ctx.getSessionHudAnchorRect === "function"
+      ? ctx.getSessionHudAnchorRect(petBounds)
+      : null;
+    const cx = petBounds.x + petBounds.width / 2;
+    const cy = petBounds.y + petBounds.height / 2;
+    const workArea = typeof ctx.getNearestWorkArea === "function"
+      ? ctx.getNearestWorkArea(cx, cy)
+      : { x: 0, y: 0, width: 1280, height: 800 };
+    const state = resolveStatusBadge();
+    if (!state) return null;
+    const input = {
+      hitRect,
+      anchorRect,
+      bodyRect: getPetBodyRect(petBounds),
+      workArea,
+      scale,
+    };
+    if (state.kind === "attention") {
+      const result = statusBadgeGeom.computeStatusBadgeBounds({ ...input, kind: "attention" });
+      return result ? { ...result, nextStageAt: null, payload: { kind: "attention" } } : null;
+    }
+    const { done, stage, nextStageAt } = state;
+    const measuredWidth = statusBadgeWidth
+      && statusBadgeWidth.agentName === (done.agentName || "")
+      ? statusBadgeWidth.width
+      : null;
+    const wideWidth = measuredWidth
+      ?? statusBadgeGeom.constants.STATUS_BADGE_DONE_MAX_WIDTH;
+    if (stage !== "small" && ctx.doNotDisturb !== true) {
+      const wide = statusBadgeGeom.computeStatusBadgeBounds({
+        ...input,
+        kind: "done",
+        width: wideWidth,
+      });
+      if (wide && !statusBadgeOverlapsBubble(wide.bounds)) {
+        return {
+          ...wide,
+          nextStageAt,
+          payload: statusBadgeDonePayload(done, stage === "open", wide.side),
+        };
+      }
+    }
+    const narrow = statusBadgeGeom.computeStatusBadgeBounds({ ...input, kind: "done" });
+    if (!narrow) return null;
+    return {
+      ...narrow,
+      nextStageAt,
+      payload: statusBadgeDonePayload(done, false, narrow.side),
+    };
+  }
+
+  function syncStatusBadge(scale = getTextScale(), computed = null) {
+    clearStatusBadgeTimer();
+    if (!statusBadgeEligible()) {
+      hideStatusBadge();
+      return null;
+    }
+    const result = computed || computeStatusBadgeBounds(scale);
+    if (!result) {
+      hideStatusBadge();
+      return null;
+    }
+    const win = ensureStatusBadge();
+    if (!win || win.isDestroyed()) return result;
+    applyZoomToWindow(win, scale);
+    win.setBounds(result.bounds);
+    sendStatusBadgeSnapshot(result.payload);
+    showStatusBadge(win);
+    scheduleStatusBadgeTimer(result.nextStageAt);
+    return result;
+  }
+
+  function reportStatusBadgeWidth(width) {
+    if (typeof width !== "number" || !Number.isFinite(width)) return false;
+    const { STATUS_BADGE_DONE_WIDTH, STATUS_BADGE_DONE_MAX_WIDTH } = statusBadgeGeom.constants;
+    if (width < STATUS_BADGE_DONE_WIDTH || width > STATUS_BADGE_DONE_MAX_WIDTH) return false;
+    const state = resolveStatusBadge();
+    if (!statusBadgeEligible() || !state || state.kind !== "done") return false;
+    const agentName = state.done.agentName || "";
+    const nextWidth = Math.round(width);
+    if (statusBadgeWidth
+        && statusBadgeWidth.agentName === agentName
+        && statusBadgeWidth.width === nextWidth) {
+      return true;
+    }
+    statusBadgeWidth = { agentName, width: nextWidth };
+    if (state.stage !== "small") repositionSessionHud();
+    return true;
+  }
+
+  function noteDashboardShown() {
+    if (!ctx.sessionStatusBadgeEnabled || !attention.current()) return;
+    // Seeing the list never acknowledges a completion or resolves a request.
+    attention.markSeen(latestSnapshot?.sessions || []);
+    syncSessionHud();
   }
 
   function sendRingSnapshot(snapshot = latestSnapshot, side = ringSide) {
@@ -647,13 +1028,11 @@ module.exports = function initSessionHud(ctx) {
       accountQuota: Array.isArray(snapshot.accountQuota) ? snapshot.accountQuota : [],
       quotaAgentIcons: snapshot.quotaAgentIcons || {},
       displayMode: ctx.quotaRingDisplayMode === "remaining" ? "remaining" : "used",
-      // The same list quota-ring-geometry.js used to size this window. Sent
-      // rather than pre-filtered out of accountQuota so the renderer's own draw
-      // rule stays the single place that decides whether a coin exists — and so
-      // the two filters cannot drift into sizing for coins nobody draws.
+      // Sizing and drawing receive the same automatic/manual selection.
       hiddenQuotaProviders: Array.isArray(ctx.quotaRingHiddenProviders)
         ? ctx.quotaRingHiddenProviders
         : [],
+      shownQuotaProviders: Array.isArray(ctx.quotaRingShownProviders) ? ctx.quotaRingShownProviders : null,
       side,
     });
   }
@@ -754,7 +1133,7 @@ module.exports = function initSessionHud(ctx) {
 
   function computeRingBounds(snapshot, scale = getTextScale(), avoidRects = []) {
     if (!ctx.win || ctx.win.isDestroyed()) return null;
-    const coinCount = countQuotaCoins(snapshot, ctx.sessionHudShowQuota !== false, ctx.quotaRingHiddenProviders);
+    const coinCount = countQuotaCoins(snapshot, ctx.sessionHudShowQuota !== false, ctx.quotaRingHiddenProviders, ctx.quotaRingShownProviders);
     if (coinCount <= 0) return null;
     const petBounds = typeof ctx.getPetWindowBounds === "function" ? ctx.getPetWindowBounds() : null;
     if (!petBounds) return null;
@@ -782,15 +1161,17 @@ module.exports = function initSessionHud(ctx) {
 
     didFinishLoad = false;
     hudFlippedAbove = false;
+    const hasTaggedFallback = layoutHasTaggedFallback(lastHudLayout);
     const hudWidth = getHudWidth(
       ctx.sessionHudShowElapsed !== false,
       ctx.sessionHudShowStateLabels !== false,
-      ctx.sessionHudShowContextUsage !== false
+      ctx.sessionHudShowContextUsage !== false,
+      hasTaggedFallback
     );
     // Provisional CSS px → DIP size; syncSessionHud() replaces it with the
     // precise computeSessionHudBounds() result before the window is shown.
     const scale = getTextScale();
-    const widthScale = getHudWidthScale(scale);
+    const widthScale = getHudWidthScale(scale, hasTaggedFallback);
     hudWindow = new BrowserWindow({
       parent: ctx.win,
       width: computeHudOuterWidth(hudWidth, scale, widthScale),
@@ -864,13 +1245,16 @@ module.exports = function initSessionHud(ctx) {
       : { x: 0, y: 0, width: 1280, height: 800 };
     const layout = computeHudLayout(snapshot, { showStateLabels: ctx.sessionHudShowStateLabels !== false });
     const height = computeHudHeight(layout.rowCount);
+    const hasTaggedFallback = layoutHasTaggedFallback(layout);
     const width = getHudWidth(
       ctx.sessionHudShowElapsed !== false,
       ctx.sessionHudShowStateLabels !== false,
-      ctx.sessionHudShowContextUsage !== false
+      ctx.sessionHudShowContextUsage !== false,
+      hasTaggedFallback
     );
-    const widthScale = getHudWidthScale(scale);
+    const widthScale = getHudWidthScale(scale, hasTaggedFallback);
     lastHudHeight = height;
+    lastHudLayout = layout;
     return computeSessionHudBounds({ hitRect, anchorRect, workArea, width, height, scale, widthScale });
   }
 
@@ -886,9 +1270,13 @@ module.exports = function initSessionHud(ctx) {
     notifyReservedOffsetIfChanged();
   }
 
-  function syncQuotaRing(snapshot, scale, hudContentBounds, options = {}) {
+  function syncQuotaRing(snapshot, scale, hudContentBounds, statusBadgeContentBounds, options = {}) {
     const ring = shouldShow(snapshot)
-      ? computeRingBounds(snapshot, scale, collectRingAvoidRects(hudContentBounds))
+      ? computeRingBounds(
+        snapshot,
+        scale,
+        collectRingAvoidRects(hudContentBounds, statusBadgeContentBounds)
+      )
       : null;
     if (!ring) {
       hideQuotaRing();
@@ -926,6 +1314,11 @@ module.exports = function initSessionHud(ctx) {
     const hudEnabled = ctx.sessionHudEnabled !== false;
     const hasSessions = snapshotHasVisibleSessions(snapshot);
     const hudComputed = show && hudEnabled && hasSessions ? computeBounds(snapshot, scale) : null;
+    if (ctx.sessionStatusBadgeEnabled && options.sendSnapshot !== false) {
+      attention.update(snapshot, Date.now(), badgeClock());
+    } else if (!ctx.sessionStatusBadgeEnabled) {
+      attention.clear();
+    }
     if (!hudComputed) {
       hideSessionHud();
     } else {
@@ -936,11 +1329,28 @@ module.exports = function initSessionHud(ctx) {
         win.setBounds(hudComputed.bounds);
         if (options.sendSnapshot !== false) sendSnapshot(snapshot);
         showSessionHud(win);
+        // Pinned HUD updates count only the rows actually presented. A folded
+        // row does not expose its sessions until expanded or opened in Dashboard.
+        if (ctx.sessionStatusBadgeEnabled && options.sendSnapshot !== false
+            && didFinishLoad && win.isVisible() && lastHudLayout) {
+          attention.markSeen(lastHudLayout.expanded);
+        }
       }
     }
 
+    const statusBadgeComputed = statusBadgeEligible()
+      ? computeStatusBadgeBounds(scale)
+      : null;
+    syncStatusBadge(scale, statusBadgeComputed);
+
     // ── Quota ring (quota only; attached beside the pet) ──
-    syncQuotaRing(snapshot, scale, hudComputed ? hudComputed.contentBounds : null, options);
+    syncQuotaRing(
+      snapshot,
+      scale,
+      hudComputed ? hudComputed.contentBounds : null,
+      statusBadgeComputed ? statusBadgeComputed.contentBounds : null,
+      options
+    );
   }
 
   function broadcastSessionSnapshot(snapshot) {
@@ -959,9 +1369,17 @@ module.exports = function initSessionHud(ctx) {
       && snapshotHasVisibleSessions(snapshot)
       ? computeBounds(snapshot, scale)
       : null;
-    syncQuotaRing(snapshot, scale, hudComputed ? hudComputed.contentBounds : null, {
-      sendSnapshot: false,
-    });
+    const statusBadgeComputed = statusBadgeEligible()
+      ? computeStatusBadgeBounds(scale)
+      : null;
+    syncStatusBadge(scale, statusBadgeComputed);
+    syncQuotaRing(
+      snapshot,
+      scale,
+      hudComputed ? hudComputed.contentBounds : null,
+      statusBadgeComputed ? statusBadgeComputed.contentBounds : null,
+      { sendSnapshot: false }
+    );
   }
 
   function getHudReservedOffset() {
@@ -983,9 +1401,24 @@ module.exports = function initSessionHud(ctx) {
     if (typeof ctx.onReservedOffsetChange === "function") ctx.onReservedOffsetChange(next);
   }
 
+  // The marker is avoided by its own bounds (not the reserved offset), so its
+  // appear/disappear edges ride the same bubble repositioning callback. The
+  // window only ever exists while the preference is on, which keeps the
+  // preference-off path identical to main.
+  function notifyStatusBadgeVisibilityChanged() {
+    const visible = !!(statusBadgeWindow && !statusBadgeWindow.isDestroyed() && statusBadgeWindow.isVisible());
+    if (visible === statusBadgeWasVisible) return;
+    statusBadgeWasVisible = visible;
+    if (typeof ctx.onReservedOffsetChange === "function") ctx.onReservedOffsetChange(lastReservedOffset);
+  }
+
   function cleanup() {
     stopAutoHidePoll();
     cancelHiddenDestroy();
+    clearStatusBadgeTimer();
+    statusBadgeLastSnapshot = null;
+    statusBadgeWidth = null;
+    attention.clear();
     if (hudWindow && !hudWindow.isDestroyed()) hudWindow.destroy();
     hudWindow = null;
     didFinishLoad = false;
@@ -993,7 +1426,11 @@ module.exports = function initSessionHud(ctx) {
     if (ringWindow && !ringWindow.isDestroyed()) ringWindow.destroy();
     ringWindow = null;
     ringDidFinishLoad = false;
+    if (statusBadgeWindow && !statusBadgeWindow.isDestroyed()) statusBadgeWindow.destroy();
+    statusBadgeWindow = null;
+    statusBadgeDidFinishLoad = false;
     lastHudHeight = HUD_ROW_HEIGHT;
+    lastHudLayout = null;
     notifyReservedOffsetIfChanged();
   }
 
@@ -1008,6 +1445,9 @@ module.exports = function initSessionHud(ctx) {
     cleanup,
     getWindow: () => hudWindow,
     getQuotaRingWindow: () => ringWindow,
+    getStatusBadgeWindow: () => statusBadgeWindow,
+    noteDashboardShown,
+    reportStatusBadgeWidth,
     // v5 three-state API
     revealFromPet,
     handlePinnedChanged,
@@ -1023,6 +1463,7 @@ module.exports.__test = {
   countQuotaCoins,
   computeHudReservedOffset,
   isHudSession,
+  layoutHasTaggedFallback,
   getHudWidth,
   getHudWidthScale,
   computeHudOuterWidth,
@@ -1031,6 +1472,7 @@ module.exports.__test = {
   pointInExpandedRect,
   computeAutoHideHotZone,
   pointInHotZone,
+  evaluateStatusBadgeEligible,
   constants: {
     HUD_WIDTH,
     HUD_WIDTH_COMPACT,
@@ -1038,6 +1480,7 @@ module.exports.__test = {
     HUD_WIDTH_LABELS_COMPACT,
     HUD_CONTEXT_USAGE_WIDTH_BUMP,
     HUD_LABELS_ONLY_WIDTH_TRIM,
+    HUD_TAGGED_FALLBACK_WIDTH_BUMP,
     HUD_HEIGHT,
     HUD_ROW_HEIGHT,
     HUD_MAX_EXPANDED_ROWS,

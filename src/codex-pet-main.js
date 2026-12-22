@@ -184,6 +184,8 @@ function createCodexPetMain(options = {}) {
       "themeVariant",
       "idleVisual",
       "petTint",
+      "petOutfit",
+      "themeAppearance",
       "petAccessory",
       "petMouthAccessory",
       "holidayAccessoryEnabled",
