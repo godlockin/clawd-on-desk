@@ -17,7 +17,9 @@ const {
   pointInExpandedRect,
   computeAutoHideHotZone,
   pointInHotZone,
+  evaluateStatusBadgeEligible,
   constants,
+  layoutHasTaggedFallback,
 } = sessionHud.__test;
 
 function mkSession(id, overrides = {}) {
@@ -58,6 +60,105 @@ describe("session HUD geometry", () => {
       result.bounds.width,
       constants.HUD_WIDTH_COMPACT + constants.HUD_WINDOW_SHELL.left + constants.HUD_WINDOW_SHELL.right
     );
+  });
+
+  // A tagged fallback row appends " · <tag>" to the title and keeps that tag at
+  // its intrinsic width while the folder label ellipsizes. Without extra window
+  // width the label-only widths (notably hudShowElapsed=false) could not fit
+  // tag + status label + pin, and the status label was pushed under the pin.
+  it("widens the HUD for tagged fallback rows across every show-toggle combination", () => {
+    for (const showElapsed of [true, false]) {
+      for (const showStateLabels of [true, false]) {
+        for (const showContextUsage of [true, false]) {
+          const plain = getHudWidth(showElapsed, showStateLabels, showContextUsage, false);
+          const tagged = getHudWidth(showElapsed, showStateLabels, showContextUsage, true);
+          assert.strictEqual(
+            tagged,
+            plain + constants.HUD_TAGGED_FALLBACK_WIDTH_BUMP,
+            `tagged rows must be wider for elapsed=${showElapsed} labels=${showStateLabels} context=${showContextUsage}`
+          );
+          assert.ok(tagged > plain, "a tagged row never gets less room than a plain one");
+        }
+      }
+    }
+  });
+
+  // The narrowest labeled configuration is the one that regressed: state labels
+  // on, elapsed and context usage off.
+  it("gives the tightest labeled configuration room for a tag, a status label and the pin", () => {
+    const narrowest = getHudWidth(false, true, false, true);
+    assert.ok(
+      narrowest >= constants.HUD_WIDTH_LABELS_COMPACT,
+      "the tightest tagged width must reach the full label width"
+    );
+  });
+
+  it("leaves untagged HUD widths unchanged", () => {
+    assert.strictEqual(getHudWidth(true, true, false, false), getHudWidth(true, true, false));
+    assert.strictEqual(getHudWidth(false, true, false, false), getHudWidth(false, true, false));
+  });
+
+  it("preserves the tagged row's CSS viewport when text grows", () => {
+    const width = getHudWidth(false, true, true, true);
+    for (const scale of [0.8, 1, 1.6]) {
+      const outer = computeHudOuterWidth(width, scale, getHudWidthScale(scale, true));
+      const shell = Math.round(constants.HUD_WINDOW_SHELL.left * scale)
+        + Math.round(constants.HUD_WINDOW_SHELL.right * scale);
+      assert.ok(Math.abs((outer - shell) / scale - width) <= 1,
+        "large text must not squeeze the fixed tag/chip/action columns");
+    }
+    assert.strictEqual(getHudWidthScale(1.6), 1.24, "ordinary rows retain compact width growth");
+  });
+
+  // Every session carries a displaySessionTag (the Telegram/Slack-style #tag),
+  // so the width predicate must use the same untitled-local-Codex rule the
+  // renderer renders the fallback row with — not bare tag presence. Otherwise
+  // every HUD of every user is 56 px wider as soon as any session is visible.
+  it("does not widen the HUD for titled or non-Codex sessions even though they all carry a tag", () => {
+    const taggedTitledCodex = {
+      agentId: "codex",
+      sessionTitle: "Fix login bug",
+      displayTitle: "Fix login bug",
+      displayFolder: "repo",
+      displaySessionTag: "2ce06946ef",
+    };
+    const taggedNonCodex = {
+      agentId: "claude-code",
+      displayTitle: "Refactor auth",
+      displayFolder: "repo",
+      displaySessionTag: "2ce06946ef",
+    };
+    const noTagAtAll = {
+      agentId: "codex",
+      displayTitle: "repo",
+      displayFolder: "repo",
+      displaySessionTag: "",
+    };
+    const layout = { expanded: [taggedTitledCodex, taggedNonCodex, noTagAtAll], folded: [] };
+    assert.strictEqual(layoutHasTaggedFallback(layout), false);
+  });
+
+  it("widens the HUD only for an untitled local Codex Desktop chat", () => {
+    const untitledDesktopChat = {
+      agentId: "codex",
+      hasAlias: false,
+      sessionTitle: "",
+      displayTitle: "repo · 2ce06946ef",
+      displayFolder: "repo",
+      displaySessionTag: "2ce06946ef",
+    };
+    const layout = { expanded: [untitledDesktopChat], folded: [] };
+    assert.strictEqual(layoutHasTaggedFallback(layout), true);
+
+    // An alias or a formal title on the same Codex session disables the
+    // fallback row, so it must disable the width bump too.
+    const aliased = { ...untitledDesktopChat, hasAlias: true, displayTitle: "My alias" };
+    const titled = { ...untitledDesktopChat, sessionTitle: "Real title", displayTitle: "Real title · 2ce06946ef" };
+    assert.strictEqual(layoutHasTaggedFallback({ expanded: [aliased], folded: [] }), false);
+    assert.strictEqual(layoutHasTaggedFallback({ expanded: [titled], folded: [] }), false);
+
+    // Folded rows count the same as expanded ones.
+    assert.strictEqual(layoutHasTaggedFallback({ expanded: [], folded: [untitledDesktopChat] }), true);
   });
 
   it("positions the visible HUD card below the pet hitbox with a fixed gap", () => {
@@ -340,6 +441,13 @@ describe("session HUD layout", () => {
     assert.strictEqual(rowCount, 2);
   });
 
+  it("excludes preference-suppressed rows from native HUD geometry and folded counts", () => {
+    const sessions = [mkSession("visible"), mkSession("completed-temporary", { hudHiddenByPreference: true })];
+    const layout = computeHudLayout({ sessions, orderedIds: ["completed-temporary", "visible"] });
+    assert.deepStrictEqual(layout.expanded.map(row => row.id), ["visible"]);
+    assert.strictEqual(layout.folded.length, 0); assert.strictEqual(layout.rowCount, 1);
+  });
+
   it("returns 0 rows for empty snapshot", () => {
     const { expanded, folded, rowCount } = computeHudLayout({ sessions: [] });
     assert.strictEqual(expanded.length, 0);
@@ -575,6 +683,24 @@ describe("session HUD auto-hide helpers", () => {
     assert.strictEqual(pointInHotZone({ x: 40, y: 90 }, zone), true); // gap covered by pad expansion
     assert.strictEqual(pointInHotZone({ x: 500, y: 500 }, zone), false);
   });
+
+  it("gates the attention marker independently from the session list", () => {
+    const base = {
+      kind: "attention",
+      enabled: true,
+      petHidden: false,
+      miniMode: false,
+      miniTransitioning: false,
+    };
+    assert.strictEqual(evaluateStatusBadgeEligible(base), true);
+    assert.strictEqual(evaluateStatusBadgeEligible({ ...base, enabled: false }), false);
+    assert.strictEqual(evaluateStatusBadgeEligible({ ...base, petHidden: true }), false);
+    assert.strictEqual(evaluateStatusBadgeEligible({ ...base, miniMode: true }), false);
+    assert.strictEqual(
+      evaluateStatusBadgeEligible({ ...base, kind: null }),
+      false
+    );
+  });
 });
 
 describe("session HUD v5 three-state runtime contracts (source-level)", () => {
@@ -668,10 +794,13 @@ describe("session HUD v5 three-state runtime contracts (source-level)", () => {
   });
 
   it("feeds visible permission and update bubble bounds into Orbit avoidance", () => {
+    const bubbleFn = src.match(/function collectBubbleAvoidRects\([\s\S]*?\n  \}/);
+    assert.ok(bubbleFn, "collectBubbleAvoidRects function missing");
+    assert.match(bubbleFn[0], /ctx\.getPermissionBubbleBounds\(\)/);
+    assert.match(bubbleFn[0], /ctx\.getUpdateBubbleWindow\(\)/);
     const collectFn = src.match(/function collectRingAvoidRects\([\s\S]*?\n  \}/);
     assert.ok(collectFn, "collectRingAvoidRects function missing");
-    assert.match(collectFn[0], /ctx\.getPermissionBubbleBounds\(\)/);
-    assert.match(collectFn[0], /ctx\.getUpdateBubbleWindow\(\)/);
+    assert.match(collectFn[0], /collectBubbleAvoidRects\(\)/);
     assert.match(
       src,
       /computeRingBounds\([\s\S]{0,160}collectRingAvoidRects\(/,
@@ -679,7 +808,7 @@ describe("session HUD v5 three-state runtime contracts (source-level)", () => {
     );
   });
 
-  it("destroys hidden HUD and quota-ring windows independently in low power idle mode", () => {
+  it("destroys hidden HUD, quota-ring, and badge windows independently in low power idle mode", () => {
     assert.ok(
       /const\s+HIDDEN_WINDOW_DESTROY_MS\s*=\s*30000/.test(src),
       "session-hud should define a hidden-window destroy delay"
@@ -689,8 +818,8 @@ describe("session HUD v5 three-state runtime contracts (source-level)", () => {
       "hidden-window destroy must be gated behind low power idle mode"
     );
     assert.ok(
-      /const hiddenDestroyTimers = \{ hud: null, ring: null \}/.test(src),
-      "HUD and ring must not cancel each other's hidden cleanup"
+      /const hiddenDestroyTimers = \{ hud: null, ring: null, badge: null \}/.test(src),
+      "HUD, ring, and status badge must not cancel each other's hidden cleanup"
     );
     assert.ok(
       /function scheduleHiddenDestroy\(kind\)\s*\{[\s\S]*?current\.destroy\(\)/.test(src),
@@ -705,6 +834,10 @@ describe("session HUD v5 three-state runtime contracts (source-level)", () => {
       "hiding a ring-only UI should schedule its own renderer cleanup"
     );
     assert.ok(
+      /function hideStatusBadge\(\)\s*\{[\s\S]*?scheduleHiddenDestroy\("badge"\)/.test(src),
+      "hiding the marker should schedule its own renderer cleanup"
+    );
+    assert.ok(
       /function showSessionHud\(win\)\s*\{[\s\S]*?cancelHiddenDestroy\("hud"\)/.test(src),
       "showing the HUD should cancel hidden-window cleanup"
     );
@@ -712,5 +845,29 @@ describe("session HUD v5 three-state runtime contracts (source-level)", () => {
       /function showQuotaRing\(win\)\s*\{[\s\S]*?cancelHiddenDestroy\("ring"\)/.test(src),
       "showing the ring should cancel only the ring cleanup"
     );
+  });
+});
+
+
+describe("quota ring selection eligibility", () => {
+  it("honors manual selections and legacy hidden providers in auto-hide eligibility", () => {
+    const snapshot = { sessions: [], accountQuota: [{
+      codexQuota: { group: { codexWeekly: { usedPercent: 10 } } },
+    }] };
+    const flags = { snapshot, sessionHudEnabled: false, showQuota: true,
+      clickRevealed: true, inHotZone: true, now: 1 };
+    assert.strictEqual(evaluateBaseEligible({ ...flags, shownQuotaProviders: [] }), false);
+    assert.strictEqual(evaluateShouldShow({ ...flags, shownQuotaProviders: [] }).show, false);
+    assert.strictEqual(evaluateShouldShow({ ...flags, hiddenQuotaProviders: ["codexQuota"] }).show, false);
+    assert.strictEqual(evaluateShouldShow({ ...flags, hiddenQuotaProviders: ["codexQuota"],
+      shownQuotaProviders: ["codexQuota"] }).show, true);
+  });
+  it("passes manual selections through the runtime mirror and renderer payload", () => {
+    const hud = fs.readFileSync(path.join(__dirname, "..", "src", "session-hud.js"), "utf8");
+    const main = fs.readFileSync(path.join(__dirname, "..", "src", "main.js"), "utf8");
+    assert.match(main, /let quotaRingShownProviders = _settingsController\.get\("quotaRingShownProviders"\)/);
+    assert.match(main, /get quotaRingShownProviders\(\) \{ return quotaRingShownProviders; \}/);
+    assert.match(main, /quotaRingShownProviders: \(v\) => \{ quotaRingShownProviders = Array\.isArray\(v\) \? v : null; \}/);
+    assert.match(hud, /shownQuotaProviders: Array\.isArray\(ctx\.quotaRingShownProviders\) \? ctx\.quotaRingShownProviders : null/);
   });
 });

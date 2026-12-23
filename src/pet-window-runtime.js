@@ -44,6 +44,14 @@ const NON_RELOADABLE_RENDER_GONE_REASONS = new Set([
 const RECONCILE_QUIET_MS = 100;
 const SETTLE_MS = 400;
 const HIT_QUIET_MS = 250;
+// Topology events and AppKit's window moves need not arrive in the same
+// order. These are bounded verification passes, not a permanent poll.
+const HIT_TOPOLOGY_CHECK_DELAYS_MS = [250, 500, 1000];
+const MAC_HIT_REPAIR_LIMIT = 2;
+// A native position only counts as the user's placement once it has rested
+// this long: on a real Mac, macOS moves the window a few hundred ms before
+// the display event, and that move must not become a restore/follow target.
+const NATIVE_PLACEMENT_SETTLE_MS = 2000;
 
 // I5: below this width/height the hit rect is degenerate (menu mini-entry's
 // fully-offscreen preload stage, or a 1-5px transition sliver) — don't try to
@@ -116,6 +124,11 @@ function createPetWindowRuntime(options = {}) {
   const windowsHitWindowFocusable = isWin && options.windowsHitWindowFocusable === true;
   const linuxWindowType = options.linuxWindowType;
   const topmostLevel = options.topmostLevel;
+  // #1275: master always-on-top preference. Gates the creation-time topmost
+  // writes and the size-preview restore so a pref-off pet is born (and
+  // stays) in the normal band; the runtime-level reassert paths gate
+  // themselves in topmost-runtime.js.
+  const getAlwaysOnTop = options.getAlwaysOnTop || (() => true);
   const getRenderWindow = options.getRenderWindow || (() => null);
   const getHitWindow = options.getHitWindow || (() => null);
   const getSettingsWindow = options.getSettingsWindow || (() => null);
@@ -223,6 +236,14 @@ function createPetWindowRuntime(options = {}) {
   const exitMiniMode = options.exitMiniMode || noop;
   const shouldReloadAfterRenderProcessGone = createRenderProcessGoneReloadGuard(options);
 
+  function canRecoverPetAnimation() {
+    if (!isMac || isPetEffectivelyHidden() || dragLocked || getMiniTransitioning()
+        || isMiniAnimating() || settingsSizePreviewSyncFrozen || imeEditingPetDodge
+        || isRoamAnimating()) return false;
+    const win = getRenderWindow();
+    return isLiveWindow(win) && !win.webContents.isDestroyed() && !win.webContents.isLoadingMainFrame();
+  }
+
   function reloadRuntimeWindowWebContents(win, reloadOptions = {}) {
     if (
       reloadOptions
@@ -253,6 +274,19 @@ function createPetWindowRuntime(options = {}) {
   // never consumed — §3 I2).
   let viewportOffsetX = 0;
   let lastLogicalBounds = null;
+  // One in-memory target for the first screen that displaced the pet.
+  // Later disconnects must not replace it with a temporary fallback.
+  let pendingDisplayRestore = null;
+  // The user's last placement: the display holding the pet's logical center
+  // and the pet's offsets into that display's workArea. Writes that only adopt
+  // a position the system chose (runReconcile's adoptNative rebases) park the
+  // same computation in nativePlacement instead, because macOS moves the
+  // window by itself during an unplug/replug. A native position that then
+  // rests for NATIVE_PLACEMENT_SETTLE_MS (e.g. a move made through the OS,
+  // like a Windows Win+Shift+Arrow) is adopted as lastPlacement by the next
+  // topology event, so the screen the pet left is no longer remembered.
+  let lastPlacement = null;
+  let nativePlacement = null;
   // PR #751 Codex review #2 (rework batch A-2): everything a later reconcile
   // pass needs to judge THIS write's outcome, frozen at write time instead of
   // recomputed fresh at reconcile time (which could disagree with what was
@@ -353,6 +387,11 @@ function createPetWindowRuntime(options = {}) {
   // forever (write derived -> WM clamps -> adopt -> next sync re-derives the
   // same target -> write derived again -> ...).
   let lastAdoptedHitOutcome = null;
+  let macHitRepairTarget = null;
+  let macHitRepairAttempts = 0;
+  let macHitRepairLimitLogged = false;
+  let hitReconcileDirty = false;
+  let hitTopologyTimer = null;
 
   // I5 applyHitInputState() single-writer state.
   let hitGeometrySuppressed = false;
@@ -596,17 +635,31 @@ function createPetWindowRuntime(options = {}) {
   // (Phase 1, frozen — see its own module comment) doesn't expose a display-id
   // lookup, so this is a small local equivalent: whichever display's workArea
   // contains the point wins, mirroring display-edge.js's own findLocalDisplay.
-  function findDisplayIdForPoint(cx, cy) {
+  // Only when no workArea does (e.g. the macOS menu bar strip) is the display's
+  // bounds consulted.
+  function findDisplayForPoint(cx, cy) {
     const displays = getAllDisplays();
     if (!Array.isArray(displays)) return null;
     for (const d of displays) {
       if (!d || !d.workArea) continue;
       const wa = d.workArea;
       if (cx >= wa.x && cx <= wa.x + wa.width && cy >= wa.y && cy <= wa.y + wa.height) {
-        return Number.isFinite(d.id) ? d.id : null;
+        return d;
+      }
+    }
+    for (const d of displays) {
+      if (!d || !isValidWorkArea(d.workArea) || !d.bounds) continue;
+      const b = d.bounds;
+      if (cx >= b.x && cx <= b.x + b.width && cy >= b.y && cy <= b.y + b.height) {
+        return d;
       }
     }
     return null;
+  }
+
+  function findDisplayIdForPoint(cx, cy) {
+    const d = findDisplayForPoint(cx, cy);
+    return d && Number.isFinite(d.id) ? d.id : null;
   }
 
   function getObservedClampInset(displayId, edge) {
@@ -951,6 +1004,10 @@ function createPetWindowRuntime(options = {}) {
   // synchronous reconcile here would read geometry that hasn't landed yet);
   // it just requeues the normal debounced quiet-point path.
   function releaseReconcileProtection() {
+    if (hitReconcileDirty) {
+      hitReconcileDirty = false;
+      scheduleHitReconcile();
+    }
     if (!reconcileDirty && deferredSweepGen < 0) return;
     reconcileDirty = false;
     scheduleReconcile();
@@ -1134,7 +1191,7 @@ function createPetWindowRuntime(options = {}) {
           y: actual.y - viewportOffsetY,
           width: actual.width,
           height: actual.height,
-        });
+        }, { adoptNative: true });
         syncDerivedSurfaces();
         return;
       }
@@ -1160,7 +1217,7 @@ function createPetWindowRuntime(options = {}) {
       y: actual.y - viewportOffsetY,
       width: actual.width,
       height: actual.height,
-    });
+    }, { adoptNative: true });
     syncDerivedSurfaces();
   }
 
@@ -1259,6 +1316,36 @@ function createPetWindowRuntime(options = {}) {
     };
   }
 
+  // Where `next` stands: the display holding the pet's logical center, the
+  // pet's offsets into that display's workArea, and that display's bounds
+  // origin. A later topology change that moves the bounds origin (macOS
+  // primary unplug) is what "follow the display" keys on; bounds rather than
+  // workArea, so a Dock or menu bar auto-hide that only reshapes the workArea
+  // never triggers it.
+  function computePlacement(next) {
+    const display = findDisplayForPoint(next.x + next.width / 2, next.y + next.height / 2);
+    if (!display || !Number.isFinite(display.id)) return null;
+    const bounds = isValidWorkArea(display.bounds) ? display.bounds : null;
+    return {
+      displayId: display.id,
+      x: next.x - display.workArea.x,
+      y: next.y - display.workArea.y,
+      boundsX: bounds ? bounds.x : null,
+      boundsY: bounds ? bounds.y : null,
+    };
+  }
+
+  // A native position that has rested since its adopt becomes the user's
+  // placement; a fresh one (macOS's own move just before the display event)
+  // is dropped, either way the pending native placement is consumed.
+  function adoptSettledNativePlacement() {
+    if (nativePlacement && now() - nativePlacement.at >= NATIVE_PLACEMENT_SETTLE_MS) {
+      const { at, ...settled } = nativePlacement;
+      lastPlacement = settled;
+    }
+    nativePlacement = null;
+  }
+
   // Regulates native writes plus derived offset/log state for one logical
   // bounds request. `next` is the caller's intended (possibly off-screen on
   // Linux) logical position; the return value is the physical rect actually
@@ -1276,12 +1363,21 @@ function createPetWindowRuntime(options = {}) {
   //    materialize result still has a non-zero Y offset (it shouldn't, if the
   //    caller clamped Y first), refuse to forward it to the renderer and log
   //    once instead of reopening the Y layout hot path.
+  //  - adoptNative: runReconcile()'s rebase — the write follows a native
+  //    position the system chose, so it only becomes lastPlacement once it
+  //    has settled (see adoptSettledNativePlacement).
   function applyPetWindowBounds(next, opts = {}) {
     const win = getRenderWindow();
     if (!isLiveWindow(win) || !next) return null;
 
     const m = materializeVirtualBounds(next, opts.workArea, opts);
     if (!m) return null;
+    // A manual placement only cancels a pending restore when it actually moved
+    // the pet: the Windows watchdog and hit-window crash recovery release a drag
+    // on the user's behalf by writing the unchanged position back.
+    const moved = !lastLogicalBounds
+      || next.x !== lastLogicalBounds.x || next.y !== lastLogicalBounds.y;
+    if (opts.manualPlacement && moved) pendingDisplayRestore = null;
 
     // Key ordering (this batch's inviolable contract): the storage
     // quantities are updated BEFORE the native write below, so any business
@@ -1289,6 +1385,13 @@ function createPetWindowRuntime(options = {}) {
     // from inside win.setBounds itself — observes the new logical position,
     // never a stale or WM-polluted one.
     lastLogicalBounds = { x: next.x, y: next.y, width: next.width, height: next.height };
+    if (opts.adoptNative) {
+      const placement = computePlacement(next);
+      nativePlacement = placement ? { ...placement, at: now() } : null;
+    } else {
+      lastPlacement = computePlacement(next);
+      nativePlacement = null;
+    }
     writeGen += 1;
     // PR #751 Codex review #2 (rework batch A-2): freeze this write's own
     // clamp-eligibility basis — a later reconcile pass judges THIS write's
@@ -1358,6 +1461,13 @@ function createPetWindowRuntime(options = {}) {
   }
 
   function showPetWindows() {
+    // #1275: these windows stayed shown; showInactive would raise the pet
+    // above the ordinary window that was covering it.
+    if (isMac && !getAlwaysOnTop()) {
+      const win = getRenderWindow();
+      if (isLiveWindow(win)) win.setOpacity(1);
+      return;
+    }
     const win = getRenderWindow();
     if (isLiveWindow(win)) {
       uncloakIfAbnormal(win);
@@ -1373,6 +1483,14 @@ function createPetWindowRuntime(options = {}) {
   }
 
   function hidePetWindows() {
+    // #1275: hiding a non-topmost Mac window leaves it on just one Space
+    // after fullscreen exits (observed on-device). Keep both windows shown;
+    // opacity hides the body and applyHitInputState makes the input pass through.
+    if (isMac && !getAlwaysOnTop()) {
+      const win = getRenderWindow();
+      if (isLiveWindow(win)) win.setOpacity(0);
+      return;
+    }
     const win = getRenderWindow();
     if (isLiveWindow(win)) win.hide();
     const hitWin = getHitWindow();
@@ -1397,6 +1515,8 @@ function createPetWindowRuntime(options = {}) {
     const nextEffective = isPetEffectivelyHidden();
     const crossedEdge = nextEffective !== prevEffective;
     if (crossedEdge) {
+      // Sent before the window shows, so the page can start painting first.
+      sendToRenderer("pet-hidden-change", nextEffective);
       if (nextEffective) {
         hidePetWindows();
         if (options.syncFloatingSurfaces !== false) hideFloatingSurfacesForPet();
@@ -1420,10 +1540,12 @@ function createPetWindowRuntime(options = {}) {
   //  - mini transitioning -> { applied:false, deferred:true,  changed:false } (petHidden untouched)
   //  - already in target  -> { applied:true,  deferred:false, changed:false }
   //  - state flipped      -> { applied:true,  deferred:false, changed:true  }
+  // When showing, keepFullscreenAutoHide restores only the manual layer without
+  // reporting manual show intent or clearing the fullscreen auto-hide layer.
   // `changed` reports whether the pet's on-screen visibility actually flipped,
   // which with the #935 auto-hide layer stacked on top is not always the same
   // as the manual flag flipping.
-  function setPetHidden(hidden) {
+  function setPetHidden(hidden, optionsArg = {}) {
     const target = !!hidden;
     const win = getRenderWindow();
     if (!isLiveWindow(win)) return { applied: false, deferred: false, changed: false };
@@ -1431,13 +1553,13 @@ function createPetWindowRuntime(options = {}) {
     // the visibility write wait for a later fullscreen poll. In the common
     // auto-hidden case the manual layer is already visible, so the retry only
     // needs to lift the fullscreen layer once the transition completes.
-    if (!target) noteManualPetShow();
+    if (!target && !optionsArg.keepFullscreenAutoHide) noteManualPetShow();
     if (getMiniTransitioning()) return { applied: false, deferred: true, changed: false };
     // #935: a manual show also clears the fullscreen auto-hide — "show" must
     // mean show NOW, not "show once the fullscreen app exits". topmost-
     // runtime's sync observes the cleared flag and holds off re-hiding for the
     // rest of that fullscreen episode.
-    const clearAutoHide = !target && fullscreenAutoHidden;
+    const clearAutoHide = !target && !optionsArg.keepFullscreenAutoHide && fullscreenAutoHidden;
     if (target === petHidden && !clearAutoHide) {
       if (!target) reassertWinTopmost();
       return { applied: true, deferred: false, changed: false };
@@ -1629,7 +1751,7 @@ function createPetWindowRuntime(options = {}) {
       height: size.height,
     };
 
-    applyPetWindowBounds(bounds);
+    applyPetWindowBounds(bounds, { manualPlacement: true });
     syncHitWin();
     repositionFloatingBubbles();
 
@@ -1663,6 +1785,10 @@ function createPetWindowRuntime(options = {}) {
 
   function getSessionHudAnchorRect(bounds) {
     return petGeometryMain.getSessionHudAnchorRect(bounds);
+  }
+
+  function getPetBodyRect(bounds) {
+    return petGeometryMain.getPetBodyRect(bounds);
   }
 
   function getVisibleContentMargins(bounds) {
@@ -1907,13 +2033,48 @@ function createPetWindowRuntime(options = {}) {
     if (hitConfirmTimer) { clearTimeoutFn(hitConfirmTimer); hitConfirmTimer = null; }
   }
 
+  // A display topology change can make AppKit/WindowServer relocate the
+  // transparent hit window independently of the render window (notably when
+  // a display disappears or a display's scale/resolution changes). The next
+  // derived target can still equal lastRequestedHitRect, so syncHitWin()'s
+  // normal same-target optimization would otherwise leave the native hit
+  // window at its OS-adjusted position. Drop every hit-side write/reconcile
+  // cache here so the topology handler's next sync performs a definitive
+  // setBounds() against the current visual geometry. If a drag owns pointer
+  // capture, syncHitWin() still defers the write; the invalidated cache then
+  // guarantees the drag-release sync cannot mistake the stale rect for a
+  // settled one.
+  function invalidateHitGeometryForTopologyChange() {
+    lastRequestedHitRect = null;
+    lastHitWorkArea = null;
+    lastHitClampBounds = null;
+    hitRetriedRect = null;
+    hitGeometryDrift = null;
+    lastAdoptedHitOutcome = null;
+    if (hitQuietTimer) { clearTimeoutFn(hitQuietTimer); hitQuietTimer = null; }
+    resetHitReconcileObservation();
+    macHitRepairTarget = null;
+    macHitRepairAttempts = 0;
+    macHitRepairLimitLogged = false;
+    if (hitTopologyTimer) { clearTimeoutFn(hitTopologyTimer); hitTopologyTimer = null; }
+    if (isMac) scheduleHitTopologyCheck(0);
+  }
+
+  function scheduleHitTopologyCheck(index) {
+    if (index >= HIT_TOPOLOGY_CHECK_DELAYS_MS.length) return;
+    hitTopologyTimer = setTimeoutFn(() => {
+      hitTopologyTimer = null;
+      if (!isLiveWindow(getHitWindow()) || !isLiveWindow(getRenderWindow())) return;
+      runHitReconcile();
+      scheduleHitTopologyCheck(index + 1);
+    }, HIT_TOPOLOGY_CHECK_DELAYS_MS[index]);
+  }
+
   // What syncHitWin() reports back. "deferred" is a normal outcome — a drag is
   // holding the pointer, the windows are not up yet, or the rect is a
   // transient sliver — and callers that care about the new geometry should
-  // retry rather than warn. "failed" means the rect could not be resolved at
-  // all; with today's guards that is unreachable (every clip step returns a
-  // rect, and bounds are non-null once the windows are live), so it is defence
-  // in depth for callers that inject their own sync, not a live path.
+  // retry rather than warn. "failed" means no rect could be resolved, or
+  // macOS kept a mismatched native rect after the bounded repair budget.
   const APPLIED_HIT_SYNC = Object.freeze({ applied: true, deferred: false });
   const DEFERRED_HIT_SYNC = Object.freeze({ applied: false, deferred: true });
   const FAILED_HIT_SYNC = Object.freeze({ applied: false, deferred: false });
@@ -1980,15 +2141,44 @@ function createPetWindowRuntime(options = {}) {
 
     const target = { x, y, width: w, height: h };
     const wasSuppressed = hitGeometrySuppressed;
+    // A cached request is not proof that AppKit kept the native window
+    // there. Read back on macOS even when the derived target is unchanged.
+    // The repair budget belongs to a target/topology, NOT a move event or a
+    // successful readback: write echoes must not re-arm a rejected write.
+    let repairNativeDrift = false;
+    let nativeRepairFailed = false;
+    if (isMac) {
+      if (!sameRect(macHitRepairTarget, target)) {
+        macHitRepairTarget = { ...target };
+        macHitRepairAttempts = 0;
+        macHitRepairLimitLogged = false;
+      }
+      const settled = lastAdoptedHitOutcome && sameRect(target, lastAdoptedHitOutcome.derived)
+        ? lastAdoptedHitOutcome.actual : target;
+      if (sameRect(lastRequestedHitRect, settled) && !sameRect(hitWin.getBounds(), settled)) {
+        if (macHitRepairAttempts < MAC_HIT_REPAIR_LIMIT) {
+          macHitRepairAttempts += 1;
+          repairNativeDrift = true;
+          logReconcileEvent("hit", settled, hitWin.getBounds(), "repair-mac-drift", "n/a", "n/a",
+            `attempt=${macHitRepairAttempts}`);
+        } else {
+          nativeRepairFailed = true;
+          if (!macHitRepairLimitLogged) {
+            macHitRepairLimitLogged = true;
+            logReconcileEvent("hit", settled, hitWin.getBounds(), "mac-repair-limit", "n/a", "n/a");
+          }
+        }
+      }
+    }
     // PR #751 Codex review #6 (rework batch B-3): if this derived target
     // matches whatever derivation last led to an adopted WM-clamped outcome,
     // keep that outcome as settled fact rather than re-initiating a write to
     // the derived value runHitReconcile() already established gets clamped
     // away — recovering from suppression always needs a real write, so that
     // still takes the normal path even if the derivation happens to match.
-    if (!wasSuppressed && lastAdoptedHitOutcome && sameRect(target, lastAdoptedHitOutcome.derived)) {
+    if (!wasSuppressed && !repairNativeDrift && lastAdoptedHitOutcome && sameRect(target, lastAdoptedHitOutcome.derived)) {
       lastRequestedHitRect = { ...lastAdoptedHitOutcome.actual };
-    } else if (wasSuppressed || !sameRect(lastRequestedHitRect, target)) {
+    } else if (wasSuppressed || repairNativeDrift || !sameRect(lastRequestedHitRect, target)) {
       // PR #751 second-review C-3 (Codex B3): lastHitWorkArea/lastHitClampBounds
       // are the write basis runHitReconcile() judges THIS rect against later
       // (A-2's own point: judge against what was true when written, not
@@ -2008,6 +2198,8 @@ function createPetWindowRuntime(options = {}) {
       hitRetriedRect = null;
       lastAdoptedHitOutcome = null;
       resetHitReconcileObservation();
+      // Also verify a repair when AppKit emits no move/resize event.
+      if (isMac) scheduleHitReconcile();
     }
     // Update shape if hitbox dimensions changed (e.g. after resize).
     if (w !== hitShapeWidth || h !== hitShapeHeight) {
@@ -2026,7 +2218,7 @@ function createPetWindowRuntime(options = {}) {
     // change hitboxes without moving the window, so the overlap answer can
     // flip right here. Cheap + edge-triggered inside.
     syncImeEditingPetDodge();
-    return APPLIED_HIT_SYNC;
+    return nativeRepairFailed ? FAILED_HIT_SYNC : APPLIED_HIT_SYNC;
   }
 
   // §4.3.11's hit-side reconcile. Debounced on its own (longer) quiet period
@@ -2082,6 +2274,19 @@ function createPetWindowRuntime(options = {}) {
   //     hitRetriedRect comment below.
   function runHitReconcile() {
     const hitWin = getHitWindow();
+    if (isMac) {
+      if (!isLiveWindow(hitWin) || !isLiveWindow(getRenderWindow())) return;
+      if (dragLocked || getMiniTransitioning() || isMiniAnimating()
+        || settingsSizePreviewSyncFrozen || isRoamAnimating()) {
+        hitReconcileDirty = true;
+        return;
+      }
+      hitReconcileDirty = false;
+      // Derive from the current visual geometry, never replay the stale
+      // pre-drag/pre-theme target. Linux keeps its separate WM grab policy.
+      syncHitWin();
+      return;
+    }
     if (!isLiveWindow(hitWin) || !lastRequestedHitRect) return;
     const actual = hitWin.getBounds();
 
@@ -2197,6 +2402,17 @@ function createPetWindowRuntime(options = {}) {
     };
   }
 
+  // Pet windows have no recreation path (#1335), so ignore close requests on Windows.
+  // before-quit sets isQuitting before normal shutdown closes the windows.
+  // macOS must allow close because MacUpdater's native quitAndInstall closes
+  // windows before before-quit, while isQuitting is still false.
+  function ignoreWindowsPetWindowClose(win, isQuitting) {
+    if (!isWin) return;
+    win.on("close", (event) => {
+      if (!isQuitting()) event.preventDefault();
+    });
+  }
+
   function createRenderWindow(optionsArg = {}) {
     const BrowserWindow = optionsArg.BrowserWindow;
     if (typeof BrowserWindow !== "function") {
@@ -2219,7 +2435,7 @@ function createPetWindowRuntime(options = {}) {
       y: initialWindowBounds.y,
       frame: false,
       transparent: true,
-      alwaysOnTop: true,
+      alwaysOnTop: getAlwaysOnTop(),
       resizable: false,
       skipTaskbar: true,
       hasShadow: false,
@@ -2233,12 +2449,29 @@ function createPetWindowRuntime(options = {}) {
       },
     });
 
+    ignoreWindowsPetWindowClose(renderWin, isQuitting);
     if (typeof optionsArg.setRenderWindow === "function") {
       optionsArg.setRenderWindow(renderWin);
     }
     renderWin.setFocusable(false);
 
     if (isLinux) {
+      // Native window updates can reset the input region. Restore the
+      // output-only window's click-through after those updates have finished.
+      let clickThroughPending = false;
+      const restoreRenderClickThrough = () => {
+        if (clickThroughPending) return;
+        clickThroughPending = true;
+        setImmediate(() => {
+          clickThroughPending = false;
+          if (isLiveWindow(renderWin)) renderWin.setIgnoreMouseEvents(true);
+        });
+      };
+      for (const event of ["move", "resize", "show"]) {
+        renderWin.on(event, restoreRenderClickThrough);
+      }
+      restoreRenderClickThrough();
+
       applyLinuxAllWorkspaces(renderWin);
       // Output-only window: keep WM keyboard focus off it, or the sticky pet
       // wins mutter's MRU focus on every workspace switch (see
@@ -2264,7 +2497,7 @@ function createPetWindowRuntime(options = {}) {
       });
     }
 
-    if (isWin) renderWin.setAlwaysOnTop(true, topmostLevel);
+    if (isWin && getAlwaysOnTop()) renderWin.setAlwaysOnTop(true, topmostLevel);
     if (isWin) {
       let sessionEndFlushed = false;
       const flushForSessionEnd = () => {
@@ -2317,6 +2550,7 @@ function createPetWindowRuntime(options = {}) {
     if (typeof BrowserWindow !== "function") {
       throw new Error("createHitWindow requires BrowserWindow");
     }
+    const isQuitting = typeof optionsArg.isQuitting === "function" ? optionsArg.isQuitting : () => false;
     const initialHitWindowBounds = getInitialHitWindowBounds();
     // Same Windows command-line limit as the pet window: keep the hit-renderer
     // theme JSON out of argv and let its preload read the latest value over IPC.
@@ -2331,7 +2565,7 @@ function createPetWindowRuntime(options = {}) {
       y: initialHitWindowBounds.y,
       frame: false,
       transparent: true,
-      alwaysOnTop: true,
+      alwaysOnTop: getAlwaysOnTop(),
       resizable: false,
       skipTaskbar: true,
       hasShadow: false,
@@ -2352,6 +2586,7 @@ function createPetWindowRuntime(options = {}) {
         ],
       },
     });
+    ignoreWindowsPetWindowClose(hitWin, isQuitting);
     // setShape: native hit region, no per-pixel alpha dependency.
     // hitWin has no visual content, so clipping is irrelevant.
     hitWin.setShape([{ x: 0, y: 0, width: initialHitWindowBounds.width, height: initialHitWindowBounds.height }]);
@@ -2368,7 +2603,7 @@ function createPetWindowRuntime(options = {}) {
     applyLinuxAllWorkspaces(hitWin);
     hitWin.showInactive();
     keepOutOfTaskbar(hitWin);
-    if (isWin) hitWin.setAlwaysOnTop(true, topmostLevel);
+    if (isWin && getAlwaysOnTop()) hitWin.setAlwaysOnTop(true, topmostLevel);
     reapplyMacVisibility();
     hitWin.loadFile(optionsArg.loadFilePath);
     if (isWin && typeof optionsArg.guardAlwaysOnTop === "function") {
@@ -2392,11 +2627,34 @@ function createPetWindowRuntime(options = {}) {
   // drag-end finally block) — both call this exact setter with false, so
   // triggering the release on the true->false transition here covers both
   // without pet-interaction-ipc.js needing to know reconcile internals.
-  function setDragLocked(value) {
+  function setDragLocked(value, releaseDelta) {
     const next = !!value;
     const wasLocked = dragLocked;
     dragLocked = next;
-    if (wasLocked && !next) releaseReconcileProtection();
+    if (wasLocked && !next) {
+      releaseReconcileProtection();
+      if (isWin && releaseDelta) applyMissedDragMove(releaseDelta);
+    }
+  }
+
+  // Only fill in a completely missed gesture. A live cursor sample wins
+  // even if the pet was dragged back to its starting point.
+  function applyMissedDragMove(delta) {
+    if (!dragSnapshot || dragSnapshot.sampledMotion || getMiniMode() || getMiniTransitioning()
+      || !isLiveWindow(getRenderWindow())) return;
+    if (!Number.isSafeInteger(delta.x) || !Number.isSafeInteger(delta.y)
+      || Math.abs(delta.x) > 65535 || Math.abs(delta.y) > 65535 || (!delta.x && !delta.y)) return;
+    const { cursor, bounds } = dragSnapshot;
+    if (!sameRect(getPetWindowBounds(), bounds)) return;
+    const target = computeAnchoredDragBounds(dragSnapshot,
+      { x: cursor.x + delta.x, y: cursor.y + delta.y }, looseClampPetToDisplays);
+    if (!target) return;
+    // A fast drop straight into mini skips the final manualPlacement write,
+    // so the fill-in has to cancel a pending restore on its own.
+    if (target.x !== bounds.x || target.y !== bounds.y) {
+      pendingDisplayRestore = null;
+    }
+    applyPetWindowBounds(target);
   }
 
   // A drag lock whose closing mouse-up was swallowed (UAC secure desktop, RDP
@@ -2407,11 +2665,22 @@ function createPetWindowRuntime(options = {}) {
   // before moving or resyncing. Collateral for a genuinely live drag is
   // bounded: dragMove() no-ops until the gesture's own pointerup completes the
   // handshake (drag-lock(false) is idempotent).
-  function releaseStrandedDragLock() {
+  //
+  // The watchdog's release and the hit-window reload recovery pass
+  // finishGesture: they release a drag that was really lost mid-air, so the
+  // gesture has to be finished (clamped, saved and dropped). The user-invoked
+  // entries move or hide the pet on purpose; a drop from where the user just
+  // placed it would undo their choice, so they only free the lock and let a
+  // live hit window unwind its own gesture.
+  //
+  // documentReplaced: the hit window's document was replaced, so the drag
+  // may have continued in the new one. Main then releases by drag id only; an
+  // id-less release would stop whatever drag the new document is running.
+  function releaseStrandedDragLock(dragId, { finishGesture = false, documentReplaced = false } = {}) {
     if (!dragLocked) return false;
     setDragLocked(false);
     clearDragSnapshot();
-    if (typeof onStrandedDragLockReleased === "function") onStrandedDragLockReleased();
+    if (typeof onStrandedDragLockReleased === "function") onStrandedDragLockReleased(dragId, { finishGesture, documentReplaced });
     return true;
   }
 
@@ -2451,13 +2720,20 @@ function createPetWindowRuntime(options = {}) {
     if (!isLiveWindow(getRenderWindow())) return;
     if (!dragSnapshot) return;
 
-    const bounds = computeAnchoredDragBounds(
-      dragSnapshot,
-      getCursorScreenPoint(),
-      looseClampPetToDisplays
-    );
+    const cursor = getCursorScreenPoint();
+    if (cursor && (cursor.x !== dragSnapshot.cursor.x || cursor.y !== dragSnapshot.cursor.y)) {
+      dragSnapshot.sampledMotion = true;
+    } else if (isWin && !dragSnapshot.sampledMotion) {
+      // A stationary first sample must not write the effective size back
+      // over rounded bounds or an external resize before the release check.
+      return;
+    }
+    const bounds = computeAnchoredDragBounds(dragSnapshot, cursor, looseClampPetToDisplays);
     if (!bounds) return;
 
+    if (bounds.x !== dragSnapshot.bounds.x || bounds.y !== dragSnapshot.bounds.y) {
+      pendingDisplayRestore = null;
+    }
     applyPetWindowBounds(bounds);
     if (isWin && isNearWorkAreaEdge(bounds)) reassertWinTopmost();
     syncHitWin();
@@ -2566,7 +2842,9 @@ function createPetWindowRuntime(options = {}) {
     settingsSizePreviewIgnoringHit = false;
     applyHitInputState();
     const hitWin = getHitWindow();
-    if (isLiveWindow(hitWin) && typeof hitWin.setAlwaysOnTop === "function") {
+    // #1275: with the master pref off, reassertWinTopmost below demotes
+    // instead of re-topping — don't fight it with a direct level write here.
+    if (isLiveWindow(hitWin) && getAlwaysOnTop() && typeof hitWin.setAlwaysOnTop === "function") {
       hitWin.setAlwaysOnTop(true, topmostLevel);
     }
     reassertWinTopmost();
@@ -2579,11 +2857,57 @@ function createPetWindowRuntime(options = {}) {
     repositionAnchoredSurfaces();
   }
 
-  function rematerializePetAfterTopologyChange() {
+  // Places the pet at an offset into a display's workArea, using the size that
+  // display resolves to and the visual clamp for the pet's visible margins.
+  function placePetAtWorkAreaOffset(workArea, x, y) {
+    const { width, height } = getEffectiveCurrentPixelSize(workArea);
+    const clamped = clampToScreenVisual(workArea.x + x, workArea.y + y, width, height, { workArea });
+    applyPetWindowBounds({ ...clamped, width, height }, { workArea });
+    syncHitWin();
+  }
+
+  function rematerializePetAfterTopologyChange(removedDisplay) {
     const current = getPetWindowBounds();
-    if (!current) return;
-    const size = getEffectiveCurrentPixelSize();
-    const clamped = clampToScreenVisual(current.x, current.y, size.width, size.height);
+    if (!current) return false;
+    // Both decisions below must see a snapshot that already includes a native
+    // position the pet has been resting on.
+    adoptSettledNativePlacement();
+
+    // Remember the user's placement only when the pet stood on the display
+    // going away. lastPlacement must be read before the write below, which
+    // moves it onto a surviving display.
+    if (!pendingDisplayRestore && !dragLocked && lastPlacement
+      && Number.isFinite(removedDisplay?.id) && removedDisplay.id !== -1
+      && lastPlacement.displayId === removedDisplay.id) {
+      pendingDisplayRestore = {
+        displayId: lastPlacement.displayId,
+        x: lastPlacement.x,
+        y: lastPlacement.y,
+      };
+    }
+
+    // Follow the display the pet is on when that display itself moved:
+    // unplugging the primary screen on macOS re-roots the surviving screen at
+    // (0,0), and clamping the stale coordinates would push the pet to that
+    // screen's edge instead of keeping its offset. The test is on the display's
+    // bounds origin, not its workArea origin: a Dock or menu bar auto-hide only
+    // reshapes the workArea and must leave the pet where it is. Enabled on
+    // macOS only — Windows and Linux move windows their own way on a primary
+    // switch, and this has only been verified on a Mac. Unmoved bounds never
+    // follow, so an ordinary metrics change cannot pull the pet back through a
+    // stale lastPlacement (see its comment above).
+    if (isMac && lastPlacement && !dragLocked && !settingsSizePreviewSyncFrozen
+      && !isRoamAnimating()) {
+      const display = getAllDisplays().find((item) => item.id === lastPlacement.displayId);
+      const workArea = display && display.workArea;
+      const bounds = display && isValidWorkArea(display.bounds) ? display.bounds : null;
+      if (isValidWorkArea(workArea) && bounds
+        && Number.isFinite(lastPlacement.boundsX) && Number.isFinite(lastPlacement.boundsY)
+        && (bounds.x !== lastPlacement.boundsX || bounds.y !== lastPlacement.boundsY)) {
+        placePetAtWorkAreaOffset(workArea, lastPlacement.x, lastPlacement.y);
+        return true;
+      }
+    }
 
     // Only mini transitions defer topology changes: mini caches its workArea
     // for an animation and has an explicit pending-topology consumer at each
@@ -2598,12 +2922,16 @@ function createPetWindowRuntime(options = {}) {
     // the old physical clamp/viewport offset must then be cleared. Always
     // refresh the materialization snapshot; applyPetWindowBounds() already
     // skips the native setBounds() call when the physical rect is unchanged.
+    const size = getEffectiveCurrentPixelSize();
+    const clamped = clampToScreenVisual(current.x, current.y, size.width, size.height);
     applyPetWindowBounds({ ...clamped, width: size.width, height: size.height });
     syncHitWin();
+    return false;
   }
 
   function handleDisplayMetricsChanged() {
     invalidateDisplaysCache();
+    invalidateHitGeometryForTopologyChange();
     // PR #751 second-review C-4 (Codex B4): all three topology events now
     // clear the observed-inset table + any pending candidate (previously
     // only this one did — see main.js's own immediate, non-debounced call
@@ -2613,7 +2941,7 @@ function createPetWindowRuntime(options = {}) {
     clearObservedClampInsets();
     reapplyMacVisibility();
     const win = getRenderWindow();
-    if (!isLiveWindow(win)) return;
+    if (!isLiveWindow(win)) return false;
     // §4.5 point 4.5-4: a topology change mid-mini-transition (enter/exit
     // animation in flight) used to be dropped here entirely — reflowing
     // against the OLD topology under the animation would fight the
@@ -2635,28 +2963,30 @@ function createPetWindowRuntime(options = {}) {
     // bug 4.5-4 already fixed for full transitions, just not peeks.
     if (getMiniTransitioning() || isMiniAnimating()) {
       notifyMiniTopologyChangedDuringTransition();
-      return;
+      return false;
     }
     if (getMiniMode()) {
       handleMiniDisplayChange();
-      return;
+      return false;
     }
     // #408 remains covered by the unconditional logical re-materialization:
     // a Windows sleep/wake size drift is snapped back to the effective size,
     // while a fully unchanged physical rect still avoids a native write.
-    rematerializePetAfterTopologyChange();
+    const placed = rematerializePetAfterTopologyChange();
     repositionAnchoredSurfaces();
+    return placed;
   }
 
-  function handleDisplayRemoved() {
+  function handleDisplayRemoved(display) {
     invalidateDisplaysCache();
+    invalidateHitGeometryForTopologyChange();
     // PR #751 second-review C-4 (Codex B4): see handleDisplayMetricsChanged()'s
     // own comment above — display-removed used to leave the inset table
     // untouched entirely, unlike metrics-changed.
     clearObservedClampInsets();
     reapplyMacVisibility();
     const win = getRenderWindow();
-    if (!isLiveWindow(win)) return;
+    if (!isLiveWindow(win)) return false;
     // §4.5 point 4.5-4 (coordinator-directed follow-up, batch 3): the same
     // gap handleDisplayMetricsChanged() had — a topology change landing
     // mid-mini-transition used to be silently dropped here too. Hand it to
@@ -2668,18 +2998,25 @@ function createPetWindowRuntime(options = {}) {
     // animation — see handleDisplayMetricsChanged()'s own comment above.
     if (getMiniTransitioning() || isMiniAnimating()) {
       notifyMiniTopologyChangedDuringTransition();
-      return;
+      return false;
     }
     if (getMiniMode()) {
       exitMiniMode();
-      return;
+      return false;
     }
-    rematerializePetAfterTopologyChange();
+    const placed = rematerializePetAfterTopologyChange(display);
     repositionAnchoredSurfaces();
+    return placed;
   }
 
-  function handleDisplayAdded() {
+  function handleDisplayAdded(display) {
+    const restore = pendingDisplayRestore && pendingDisplayRestore.displayId === display?.id
+      ? pendingDisplayRestore : null;
+    // Consume this reconnect even when a protected interaction takes priority.
+    if (restore) pendingDisplayRestore = null;
+    let placed = false;
     invalidateDisplaysCache();
+    invalidateHitGeometryForTopologyChange();
     // PR #751 second-review C-4 (Codex B4): see handleDisplayMetricsChanged()'s
     // own comment above — display-added used to leave the inset table
     // untouched entirely, unlike metrics-changed.
@@ -2698,11 +3035,17 @@ function createPetWindowRuntime(options = {}) {
         notifyMiniTopologyChangedDuringTransition();
       } else if (getMiniMode()) {
         handleMiniDisplayChange();
+      } else if (restore && isValidWorkArea(display.workArea)
+        && !dragLocked && !settingsSizePreviewSyncFrozen && !isRoamAnimating()) {
+        placePetAtWorkAreaOffset(display.workArea, restore.x, restore.y);
+        flushRuntimeStateToPrefs();
+        placed = true;
       } else {
-        rematerializePetAfterTopologyChange();
+        placed = rematerializePetAfterTopologyChange();
       }
     }
     repositionAnchoredSurfaces();
+    return placed;
   }
 
   return {
@@ -2711,6 +3054,7 @@ function createPetWindowRuntime(options = {}) {
     getHitRectScreen,
     getUpdateBubbleAnchorRect,
     getSessionHudAnchorRect,
+    getPetBodyRect,
     getPetWindowBounds,
     applyPetWindowBounds,
     applyPetWindowPosition,
@@ -2739,6 +3083,7 @@ function createPetWindowRuntime(options = {}) {
     getInitialHitWindowBounds,
     createRenderWindow,
     createHitWindow,
+    canRecoverPetAnimation,
     reloadWindowWebContents: reloadRuntimeWindowWebContents,
     setDragLocked,
     isDragLocked,
