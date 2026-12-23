@@ -9,11 +9,35 @@ const {
   getDirectSendFocusTarget,
   getFocusableLocalHudSessionIds,
   getSessionFocusTarget,
+  getSessionFocusWtHwnd,
   isFocusableLocalHudSession,
+  isKdeWaylandSession,
+  mergeSessionFocusEntry,
 } = require("../src/session-focus");
 const { makeSessionKey } = require("../src/session-key");
 
 describe("session focus helpers", () => {
+  it("keeps a permission's terminal PID and tab ancestry when the live row has neither", () => {
+    const session = { agentId: "claude-code", state: "working", sourcePid: null, pidChain: null };
+    const card = { sourcePid: 101, pidChain: [303, 202, 101] };
+    const entry = mergeSessionFocusEntry(session, card, "pending");
+    assert.strictEqual(entry.sourcePid, card.sourcePid);
+    assert.deepStrictEqual(entry.pidChain, card.pidChain);
+    for (const osPlatform of ["win32", "darwin", "linux"]) {
+      assert.strictEqual(getSessionFocusTarget(entry, { osPlatform, env: {} }).type, "terminal");
+    }
+  });
+
+  it("does not consult IDE availability for ordinary terminals or cmux without a terminal id", () => {
+    const getSessionFocusAvailability = () => assert.fail("unexpected app lookup");
+    for (const osPlatform of ["darwin", "linux", "win32"]) {
+      for (const editor of ["JetBrains", "Zed", "Windsurf", "cmux", null]) {
+        const entry = { id: "opencode", agentId: "opencode", sourcePid: 20, editor, pidChain: [41, 20] };
+        assert.strictEqual(getSessionFocusTarget(entry, { osPlatform, env: {}, getSessionFocusAvailability }).type, "terminal");
+      }
+    }
+  });
+
   it("selects local HUD-visible terminal and Codex Desktop thread sessions", () => {
     const snapshot = {
       sessions: [
@@ -80,6 +104,25 @@ describe("session focus helpers", () => {
       type: null,
       url: null,
     });
+  });
+
+  it("never opens a Codex Desktop thread or terminal for a non-default profile card", () => {
+    const entry = {
+      id: "codex:019e115a-4df2-7ed0-b90e-8e6345aca777",
+      agentId: "codex",
+      codexOriginator: "codex_work_desktop",
+      sourcePid: 123,
+      codexProfileId: "company",
+      codexProfileLabel: "Company",
+    };
+    assert.deepStrictEqual(getSessionFocusTarget(entry), {
+      canFocus: false,
+      type: null,
+      url: null,
+      reason: "codex-profile-not-active",
+    });
+    assert.equal(isFocusableLocalHudSession({ ...entry, state: "working" }), false);
+    assert.equal(getDirectSendFocusTarget(entry).canFocus, false);
   });
 
   it("keeps Codex CLI UUIDs on the terminal focus path", () => {
@@ -360,10 +403,83 @@ describe("session focus helpers", () => {
     );
   });
 
+  it("issue #1506: mergeSessionFocusEntry keeps cmux terminal metadata from the live session", () => {
+    const termId = "term_1ff0e0b12c4704fb9d5ec1cb4e27dbb7";
+    const socket = "/var/folders/5q/T/cmux-tui-501/cmux-app-rc.sock";
+    const current = mergeSessionFocusEntry({
+      codexClientEphemeral: true,
+      sourcePid: 731,
+      cmuxTerminalId: termId,
+      cmuxSocket: socket,
+    }, {
+      codexClientEphemeral: false,
+      sourcePid: 999,
+      cmuxTerminalId: "stale",
+      cmuxSocket: "/tmp/stale.sock",
+    }, "codex:s1");
+    assert.strictEqual(current.cmuxTerminalId, termId);
+    assert.strictEqual(current.cmuxSocket, socket);
+  });
+
   it("rejects malformed entries defensively", () => {
     assert.strictEqual(isFocusableLocalHudSession(null), false);
     assert.strictEqual(isFocusableLocalHudSession({ sourcePid: 1 }), false);
     assert.deepStrictEqual(getFocusableLocalHudSessionIds({ sessions: "bad" }), []);
     assert.deepStrictEqual(getFocusableLocalHudSessionIds(null), []);
+  });
+
+  it("keeps Linux terminals focusable only where a window can be raised", () => {
+    const linux = (env) => ({ osPlatform: "linux", env });
+    const gnomeWayland = linux({ XDG_SESSION_TYPE: "wayland", XDG_CURRENT_DESKTOP: "ubuntu:GNOME" });
+    const entry = { id: "local", sourcePid: 1000 };
+
+    assert.deepStrictEqual(getSessionFocusTarget(entry, gnomeWayland), {
+      canFocus: false, type: null, url: null, reason: "linux-wayland-window-raise",
+    });
+    assert.strictEqual(getSessionFocusTarget(entry, linux({ XDG_SESSION_TYPE: "wayland", XDG_CURRENT_DESKTOP: "KDE", KDE_SESSION_VERSION: "6" })).canFocus, true);
+    assert.strictEqual(getSessionFocusTarget(entry, linux({ XDG_SESSION_TYPE: "x11", XDG_CURRENT_DESKTOP: "GNOME" })).canFocus, true);
+    assert.strictEqual(getSessionFocusTarget(entry, linux({})).canFocus, true);
+    // The same environment says nothing about another host OS.
+    assert.strictEqual(getSessionFocusTarget(entry, { osPlatform: "darwin", env: gnomeWayland.env }).canFocus, true);
+
+    // A pane or editor tab can still be selected without raising the window.
+    assert.strictEqual(getSessionFocusTarget({ ...entry, tmuxSocket: "/tmp/tmux-1000/default" }, gnomeWayland).canFocus, true);
+    assert.strictEqual(getSessionFocusTarget({ ...entry, tmuxClient: "/dev/pts/1" }, gnomeWayland).canFocus, true);
+    assert.strictEqual(getSessionFocusTarget({ ...entry, editor: "code" }, gnomeWayland).canFocus, true);
+    assert.strictEqual(getSessionFocusTarget({ ...entry, hasPaneFocusTarget: true }, gnomeWayland).canFocus, true);
+    for (const hasPaneFocusTarget of [false, "true", 1]) {
+      assert.strictEqual(getSessionFocusTarget({ ...entry, hasPaneFocusTarget }, gnomeWayland).canFocus, false);
+    }
+  });
+
+  it("detects only Plasma 6 or newer on KDE Wayland", () => {
+    const env = { XDG_SESSION_TYPE: "wayland", XDG_CURRENT_DESKTOP: "KDE", KDE_SESSION_VERSION: "6" };
+    assert.strictEqual(isKdeWaylandSession(env), true);
+    assert.strictEqual(isKdeWaylandSession({ ...env, XDG_CURRENT_DESKTOP: "ubuntu:KDE" }), true);
+    assert.strictEqual(isKdeWaylandSession({ ...env, XDG_SESSION_TYPE: "x11" }), false);
+    assert.strictEqual(isKdeWaylandSession({ ...env, XDG_CURRENT_DESKTOP: "GNOME" }), false);
+    assert.strictEqual(isKdeWaylandSession({ XDG_SESSION_TYPE: "wayland" }), false);
+    assert.strictEqual(isKdeWaylandSession({ ...env, KDE_SESSION_VERSION: "7" }), true);
+    for (const version of ["5", "", "6junk", "6.0", " 6 ", undefined]) {
+      const unsupported = { ...env };
+      if (version === undefined) delete unsupported.KDE_SESSION_VERSION;
+      else unsupported.KDE_SESSION_VERSION = version;
+      assert.strictEqual(isKdeWaylandSession(unsupported), false, String(version));
+      assert.strictEqual(getSessionFocusTarget({ id: "local", sourcePid: 1000 }, {
+        osPlatform: "linux", env: unsupported,
+      }).canFocus, false, String(version));
+    }
+  });
+
+  it("issue #1392: Claude Desktop ignores a stored WT handle, other sessions keep it", () => {
+    assert.strictEqual(
+      getSessionFocusWtHwnd({ claudeEntrypoint: "claude-desktop", wtHwnd: "0x51" }),
+      null,
+      "the stored WT handle is only whatever terminal was foreground at event time"
+    );
+    assert.strictEqual(getSessionFocusWtHwnd({ claudeEntrypoint: "cli", wtHwnd: "0x51" }), "0x51");
+    assert.strictEqual(getSessionFocusWtHwnd({ wtHwnd: "0x51" }), "0x51");
+    assert.strictEqual(getSessionFocusWtHwnd({ claudeEntrypoint: "claude-desktop" }), null);
+    assert.strictEqual(getSessionFocusWtHwnd(null), undefined);
   });
 });
