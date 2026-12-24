@@ -43,6 +43,13 @@ function syncSessionHudVisibility() {
   if (typeof ctx.syncSessionHudVisibility === "function") ctx.syncSessionHudVisibility();
 }
 
+// The tray menu is static; rebuild on transition flag changes so dependent
+// items do not retain stale enabled states (#1382).
+function rebuildMenus() {
+  ctx.buildContextMenu();
+  ctx.buildTrayMenu();
+}
+
 function refreshTheme() {
   cancelPendingMiniPeek(true);
   MINI_OFFSET_RATIO = ctx.theme.miniMode.offsetRatio;
@@ -442,7 +449,8 @@ function getMiniEnterDurationMs(state) {
 }
 
 function getMiniRestState() {
-  return ctx.doNotDisturb ? "mini-sleep" : "mini-idle";
+  if (ctx.doNotDisturb) return "mini-sleep";
+  return ctx.hasPendingReminderAttention?.() ? "mini-alert" : "mini-idle";
 }
 
 // §4.5 point 4.5-4 default topology consumption: mini mode is still active,
@@ -506,6 +514,7 @@ function consumeTopologyForMiniPeekIn() {
 // actually check" since nothing was left to call
 // releaseReconcileProtection().
 function finalizeMiniProtectionExit(onConsumeTopology) {
+  const wasTransitioning = miniTransitioning;
   miniTransitioning = false;
   isAnimating = false;
   if (typeof ctx.releaseReconcileProtection === "function") ctx.releaseReconcileProtection();
@@ -513,6 +522,7 @@ function finalizeMiniProtectionExit(onConsumeTopology) {
     pendingTopologyMaterialize = false;
     if (typeof onConsumeTopology === "function") onConsumeTopology();
   }
+  if (wasTransitioning) rebuildMenus();
 }
 
 function finishMiniEntry(delayMs) {
@@ -521,7 +531,8 @@ function finishMiniEntry(delayMs) {
   miniTransitionTimer = setTimeout(() => {
     miniTransitionTimer = null;
     finalizeMiniProtectionExit(consumeTopologyForMiniRest);
-    ctx.applyState(getMiniRestState());
+    const rest = getMiniRestState();
+    ctx.applyState(rest, undefined, ctx.getReminderReselectionOptions?.(rest));
   }, settleMs);
 }
 
@@ -612,8 +623,7 @@ function enterMiniMode(wa, viaMenu, edge) {
   ctx.sendToRenderer("mini-mode-change", true, miniEdge);
   ctx.sendToHitWin("hit-state-sync", { miniMode: true });
   miniTransitioning = true;
-  ctx.buildContextMenu();
-  ctx.buildTrayMenu();
+  rebuildMenus();
   syncSessionHudVisibility();
 
   const enterSvgState = ctx.doNotDisturb ? "mini-enter-sleep" : "mini-enter";
@@ -722,6 +732,7 @@ function exitMiniMode() {
   // display-metrics-changed, move-window-by, checkMiniModeSnap, etc.)
   // from interfering with the animation. Both flags clear in onDone.
   miniTransitioning = true;
+  rebuildMenus();
   miniSnap = null;
   miniSleepPeeked = false;
   miniPeeked = false;
@@ -749,10 +760,10 @@ function exitMiniMode() {
     ctx.sendToRenderer("mini-clip", null);
     ctx.sendToRenderer("mini-mode-change", false);
     ctx.sendToHitWin("hit-state-sync", { miniMode: false });
-    ctx.buildContextMenu();
-    ctx.buildTrayMenu();
     syncSessionHudVisibility();
-    if (ctx.doNotDisturb) {
+    if (ctx.doNotDisturb && ctx.isMeetingModeActive?.()) {
+      ctx.applyDndSleepState();
+    } else if (ctx.doNotDisturb) {
       ctx.doNotDisturb = false;
       ctx.sendToRenderer("dnd-change", false);
       ctx.sendToHitWin("hit-state-sync", { dndEnabled: false });
@@ -761,11 +772,16 @@ function exitMiniMode() {
       ctx.applyState("waking");
     } else {
       const resolved = ctx.resolveDisplayState();
-      ctx.applyState(resolved, ctx.getSvgOverride(resolved));
+      ctx.applyState(resolved, ctx.getSvgOverride(resolved), ctx.getReminderReselectionOptions?.(resolved));
     }
     // #329: a deferred update bubble may be waiting on mini exit.
     if (typeof ctx.notifyUpdaterSilentExit === "function") {
       try { ctx.notifyUpdaterSilentExit(); } catch {}
+    }
+    // Gravity is suspended in mini mode; let the caller settle the pet after
+    // the exit animation and both mini flags have finished.
+    if (typeof ctx.onMiniExited === "function") {
+      try { ctx.onMiniExited(); } catch {}
     }
   }, animCtx);
 }
@@ -791,6 +807,7 @@ function enterMiniViaMenu() {
   miniEdge = edge;
 
   miniTransitioning = true;
+  rebuildMenus();
   syncSessionHudVisibility();
 
   // Pre-entry crabwalk still uses the normal-size render/layout path. Send the
@@ -877,12 +894,19 @@ function handleDisplayChange() {
   // (已含 X offset),不读物理 ctx.win.getBounds()
   const start = ctx.getPetWindowBounds();
   const snapY = miniSnap ? miniSnap.y : start.y;
-  const wa = ctx.getNearestWorkArea(currentMiniX + size.width / 2, snapY + size.height / 2);
+  // Keep the attached display while it still exists: searching by window center
+  // can tie with a neighbor for tiny pets sitting exactly on a seam.
+  const attachedWorkArea = getAttachedMiniWorkArea();
+  const wa = attachedWorkArea
+    || ctx.getNearestWorkArea(currentMiniX + size.width / 2, snapY + size.height / 2);
   lastMiniWorkArea = wa;
   currentMiniX = calcMiniX(wa, size);
   // mini 的 y 必须在工作区内(逻辑坐标),加回两端 clamp
   const clampedY = clampY(snapY, wa, size.height);
   miniSnap = { y: clampedY, width: size.width, height: size.height };
+  // The seam must be current before syncHitWin(), which clips the hit rect
+  // against getContainedSeam().
+  refreshContainedBoundary(wa, clampedY + size.height / 2);
   ctx.applyPetWindowBounds({ x: currentMiniX, y: clampedY, width: size.width, height: size.height }, { workArea: wa });
   // §4.5 point 5 / §12.9: this write can be an offset-only change (physical
   // rect unchanged, only the logical/offset split shifted), which produces
@@ -890,7 +914,6 @@ function handleDisplayChange() {
   // async reconcile that may never fire (I6: "offset change is also a
   // window move").
   ctx.syncHitWin();
-  refreshContainedBoundary(wa, clampedY + size.height / 2);
   syncContainedClip();
   syncSessionHudVisibility();
 }
@@ -906,10 +929,11 @@ function handleResize(sizeKey) {
   currentMiniX = calcMiniX(wa, size);
   const clampedY = clampY(curY, wa, size.height);
   miniSnap = { y: clampedY, width: size.width, height: size.height };
+  // See handleDisplayChange(): compute the seam before syncHitWin() clips against it.
+  refreshContainedBoundary(wa, clampedY + size.height / 2);
   ctx.applyPetWindowBounds({ x: currentMiniX, y: clampedY, width: size.width, height: size.height }, { workArea: wa });
   // See handleDisplayChange() above — same offset-only-write hit sync gap.
   ctx.syncHitWin();
-  refreshContainedBoundary(wa, clampedY + size.height / 2);
   syncContainedClip();
   syncSessionHudVisibility();
   return true;

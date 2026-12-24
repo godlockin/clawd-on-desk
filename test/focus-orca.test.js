@@ -219,13 +219,20 @@ describe("orcaPaneKeyFromEnv / applyOrcaPaneKey", () => {
     };
     walk(hooksDir);
 
-    // AGENTS.md:155 — OpenClaw's Phase 1 integration is state-only, with no
-    // permission bubble and no terminal focus, so it has nothing to focus.
+    // docs/project/agents/state-only-hooks.md (OpenClaw) — the Phase 1
+    // integration is state-only, with no permission bubble and no terminal
+    // focus, so it has nothing to focus.
     const stateOnly = new Set([path.join("openclaw-plugin", "index.js")]);
+    // This helper returns validated worker-only metadata; it never emits state
+    // or supplies a focus target. The real CodeBuddy hook remains checked below.
+    // Its spawned handoff regression verifies that both the HTTP state body
+    // and merged worker metadata retain the hook's Orca pane key.
+    const metadataOnly = new Set(["codebuddy-native-handoff.js"]);
 
     const missing = [];
     for (const file of files) {
-      if (stateOnly.has(path.relative(hooksDir, file))) continue;
+      const relative = path.relative(hooksDir, file);
+      if (stateOnly.has(relative) || metadataOnly.has(relative)) continue;
       const src = fs.readFileSync(file, "utf8");
       // pid_chain, not tmux_client: a producer that reports a process chain is one
       // whose sessions can be focus targets, whether or not it ever grew tmux
@@ -839,9 +846,14 @@ describe("Windows Orca window fallback", () => {
       // Gating those two off must not also lock out the console recovery further
       // down, which is an identity signal rather than a guess: its reason
       // whitelist has to accept the Orca branch's negative outcomes.
+      const recoveryList = script.slice(
+        script.indexOf("$consoleRecoveryReasons = @("),
+        script.indexOf("$wtHwndFromHookInvalid")
+      );
+      assert.match(recoveryList, /'orca-window-missing'/);
+      assert.match(recoveryList, /'orca-window-ambiguous'/);
       const conhostGate = script.slice(script.indexOf("$pendingConsoleHwnd -ne [IntPtr]::Zero) {"));
-      assert.match(conhostGate, /\$reason -eq 'orca-window-missing'/);
-      assert.match(conhostGate, /\$reason -eq 'orca-window-ambiguous'/);
+      assert.match(conhostGate, /\$consoleRecoveryReasons -contains \$reason/);
       // The WT title guess stays locked out, though — for an Orca session it can
       // only ever name an unrelated terminal.
       assert.ok(script.includes("if (-not $focused -and $reason -eq 'no-parent-window') {"),

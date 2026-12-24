@@ -111,6 +111,42 @@ function session(state, overrides = {}) {
   };
 }
 
+describe("Claude profile labels in session snapshots (#1250)", () => {
+  const os = require("os");
+  const path = require("path");
+  const { effectiveClaudeConfigDirs } = require("../hooks/claude-config-dirs");
+  const defaultDir = path.join(os.homedir(), ".claude");
+  const workDir = path.join(os.homedir(), ".claude-work");
+  const twoFolders = effectiveClaudeConfigDirs([{ dir: workDir, label: "Job" }], { primaryDir: defaultDir });
+
+  function snapshotWith(sessions, claudeConfigDirs) {
+    return buildSessionSnapshot(new Map(sessions), { statePriority: STATE_PRIORITY, claudeConfigDirs });
+  }
+
+  it("labels local Claude sessions by folder once two folders are managed", () => {
+    const snap = snapshotWith([
+      ["work", session("working", { claudeConfigDir: workDir })],
+      ["home", session("working")],
+      ["codex", session("working", { agentId: "codex", claudeConfigDir: workDir })],
+      ["remote", session("working", { claudeConfigDir: workDir, host: "devbox" })],
+    ], twoFolders);
+    const byId = Object.fromEntries(snap.sessions.map((entry) => [entry.id, entry]));
+    assert.strictEqual(byId.work.claudeProfileLabel, "Job");
+    assert.strictEqual(byId.work.claudeConfigDir, workDir);
+    assert.strictEqual(byId.home.claudeProfileLabel, "default");
+    assert.strictEqual(byId.codex.claudeProfileLabel, "");
+    assert.strictEqual(byId.remote.claudeProfileLabel, "");
+  });
+
+  it("shows no label with a single folder, and relabels through the signature", () => {
+    const single = snapshotWith([["work", session("working", { claudeConfigDir: workDir })]],
+      effectiveClaudeConfigDirs([], { primaryDir: defaultDir }));
+    assert.strictEqual(single.sessions[0].claudeProfileLabel, "");
+    const labelled = snapshotWith([["work", session("working", { claudeConfigDir: workDir })]], twoFolders);
+    assert.notStrictEqual(sessionSnapshotSignature(single), sessionSnapshotSignature(labelled));
+  });
+});
+
 describe("startup-recovered session snapshots", () => {
   it("exposes the marker, disables focus, and includes marker changes in the signature", () => {
     const recovered = buildSessionSnapshot(new Map([
@@ -248,6 +284,21 @@ describe("display session tags", () => {
     changed.sessions[0].displaySessionTag = "deadbeef00";
 
     assert.notStrictEqual(sessionSnapshotSignature(snapshot), sessionSnapshotSignature(changed));
+  });
+
+  it("exposes validated Codex plan progress and broadcasts changes", () => {
+    const build = (planProgress, agentId = "codex") => buildSessionSnapshot(new Map([
+      ["plan-session", session("working", { agentId, planProgress })],
+    ]), { statePriority: STATE_PRIORITY });
+    const current = build({ completed: 1, total: 3, percent: 33 });
+    const advanced = build({ completed: 2, total: 3, percent: 67 });
+    const invalid = build({ completed: 4, total: 3, percent: 133 });
+    const otherAgent = build({ completed: 1, total: 3, percent: 33 }, "claude-code");
+
+    assert.deepStrictEqual(current.sessions[0].planProgress, { completed: 1, total: 3, percent: 33 });
+    assert.notStrictEqual(sessionSnapshotSignature(current), sessionSnapshotSignature(advanced));
+    assert.equal("planProgress" in invalid.sessions[0], false);
+    assert.equal("planProgress" in otherAgent.sessions[0], false);
   });
 });
 
@@ -527,6 +578,39 @@ describe("sessionDisplayTitle cwd fallback", () => {
     });
   });
 
+  // The server namespaces custom agent session ids as `<customId>:<id>` so
+  // separate applications cannot overwrite each other's sessions. Without
+  // stripping it, every untitled, cwd-less custom session showed as "custom..".
+  describe("custom agent namespace prefix", () => {
+    const CUSTOM = "custom-remote-bot-0123456789ab";
+    const custom = (id, overrides = {}) =>
+      sessionDisplayTitle(id, session("working", { agentId: CUSTOM, ...overrides }));
+
+    it("strips the namespace before shortening", () => {
+      assert.strictEqual(custom(`${CUSTOM}:ntfy`), "ntfy");
+      assert.strictEqual(custom(`${CUSTOM}:build42`), "build4..");
+    });
+
+    it("strips the namespace for callers that only pass the namespaced id", () => {
+      assert.strictEqual(sessionDisplayTitle(`${CUSTOM}:build42`, session("working", { agentId: undefined })), "build4..");
+    });
+
+    it("prefers a real session title over the stripped id", () => {
+      assert.strictEqual(custom(`${CUSTOM}:build42`, { sessionTitle: "build42" }), "build42");
+    });
+
+    it("keeps the namespace when agentId names a different agent", () => {
+      assert.strictEqual(
+        sessionDisplayTitle(`${CUSTOM}:build42`, session("working", { agentId: "claude-code" })),
+        "custom.."
+      );
+    });
+
+    it("does not shorten an id that is only the namespace into an empty title", () => {
+      assert.strictEqual(custom(`${CUSTOM}:`), "custom..");
+    });
+  });
+
   it("declares the internal-workspace suppression as an explicit agent/path pairing", () => {
     assert.deepStrictEqual(
       INTERNAL_WORKSPACE_AGENTS.map((entry) => entry.agentId).sort(),
@@ -638,6 +722,151 @@ describe("state-session-snapshot builder", () => {
       createdAt: 20,
     }]);
     assert.match(sessionSnapshotSignature(snapshot), /g-orphan/);
+  });
+
+  it("PR #1454 follow-up: orders CodeBuddy rows by firstSeenAt within a group ranked by its latest activity", () => {
+    const sessions = new Map([
+      ["cb-ide", session("working", { agentId: "codebuddy", host: "CVM", firstSeenAt: 1000, updatedAt: 9000 })],
+      ["cb-cli", session("idle", { agentId: "codebuddy", host: "CVM", firstSeenAt: 2000, updatedAt: 3000 })],
+      ["other", session("working", { agentId: "claude-code", updatedAt: 4000 })],
+    ]);
+    const before = buildSessionSnapshot(sessions);
+    assert.deepEqual(before.orderedIds, ["cb-cli", "cb-ide", "other"]);
+    assert.deepEqual(before.groups.find(g => g.host === "CVM").ids, ["cb-cli", "cb-ide"]);
+    assert.equal(before.lastSessionId, "cb-ide");
+    assert.equal(before.hudLastSessionId, "cb-ide");
+    sessions.get("cb-cli").updatedAt = 12000;
+    const after = buildSessionSnapshot(sessions);
+    assert.deepEqual(after.orderedIds, before.orderedIds);
+    assert.equal(after.lastSessionId, "cb-cli");
+    assert.equal(after.hudLastSessionId, "cb-cli");
+    sessions.get("other").updatedAt = 15000;
+    assert.deepEqual(buildSessionSnapshot(sessions).orderedIds, ["other", "cb-cli", "cb-ide"], "a newer agent moves ahead of the whole group");
+    sessions.get("other").updatedAt = 3000;
+    assert.deepEqual(buildSessionSnapshot(sessions).orderedIds, ["cb-cli", "cb-ide", "other"], "other agents retain activity ordering");
+  });
+
+  it("PR #1454 follow-up: keeps an active early CodeBuddy row above newer idle sessions", () => {
+    const sessions = new Map([
+      ["cb-old", session("working", { agentId: "codebuddy", firstSeenAt: 100, updatedAt: 6000 })],
+      ...Array.from({ length: 5 }, (_, index) => [
+        `claude-${index}`,
+        session("idle", { updatedAt: 5000 - index }),
+      ]),
+    ]);
+    const snapshot = buildSessionSnapshot(sessions);
+    assert.equal(snapshot.orderedIds[0], "cb-old");
+    assert.deepEqual(snapshot.orderedIds.slice(1), ["claude-0", "claude-1", "claude-2", "claude-3", "claude-4"]);
+  });
+
+  it("PR #1454 follow-up: keeps tied CodeBuddy entries adjacent regardless of input order", () => {
+    const entries = [
+      ["a", session("working", { agentId: "codebuddy", firstSeenAt: 1000, updatedAt: 5000 })],
+      ["z", session("working", { agentId: "codebuddy", firstSeenAt: 2000, updatedAt: 5000 })],
+      ["m", session("working", { agentId: "claude-code", updatedAt: 5000 })],
+    ];
+    for (const order of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+      const sessions = new Map(order.map((index) => entries[index]));
+      const snapshot = buildSessionSnapshot(sessions);
+      assert.deepEqual(snapshot.orderedIds, ["z", "a", "m"]);
+    }
+  });
+
+  it("PR #1454 follow-up: falls back to updatedAt when CodeBuddy firstSeenAt is missing or invalid", () => {
+    const sessions = new Map([
+      ["cb-missing", session("working", { agentId: "codebuddy", updatedAt: 5000 })],
+      ["cb-zero", session("working", { agentId: "codebuddy", firstSeenAt: 0, updatedAt: 4000 })],
+      ["cb-nan", session("working", { agentId: "codebuddy", firstSeenAt: NaN, updatedAt: 3000 })],
+      ["cb-seen", session("working", { agentId: "codebuddy", firstSeenAt: 1000, updatedAt: 2000 })],
+    ]);
+    assert.deepEqual(
+      buildSessionSnapshot(sessions).orderedIds,
+      ["cb-missing", "cb-zero", "cb-nan", "cb-seen"]
+    );
+  });
+
+  it("PR #1454 follow-up: changes the snapshot signature when only activity order changes", () => {
+    const sessions = new Map([
+      ["X", session("working", { agentId: "codex", updatedAt: 100 })],
+      ["C", session("idle", { agentId: "codebuddy", firstSeenAt: 200, updatedAt: 400 })],
+      ["B", session("idle", { agentId: "codebuddy", firstSeenAt: 225, updatedAt: 450 })],
+      ["A", session("idle", { agentId: "codebuddy", firstSeenAt: 250, updatedAt: 900 })],
+    ]);
+    const before = buildSessionSnapshot(sessions, { statePriority: STATE_PRIORITY });
+    assert.deepStrictEqual(before.orderedIds, ["A", "B", "C", "X"]);
+    assert.deepStrictEqual(before.menuOrderedIds, ["X", "A", "B", "C"]);
+    const beforeSignature = sessionSnapshotSignature(before);
+    sessions.get("X").updatedAt = 600;
+    const after = buildSessionSnapshot(sessions, { statePriority: STATE_PRIORITY });
+    assert.deepStrictEqual(after.orderedIds, before.orderedIds);
+    assert.deepStrictEqual(after.menuOrderedIds, before.menuOrderedIds);
+    assert.notStrictEqual(sessionSnapshotSignature(after), beforeSignature);
+  });
+
+  it("PR #1454 follow-up: keeps remote dashboard groups and their CodeBuddy ranking scoped to each host", () => {
+    const sessions = new Map([
+      ["local-claude", session("working", { agentId: "claude-code", updatedAt: 500 })],
+      ["remote-a-claude", session("working", { agentId: "claude-code", host: "A", updatedAt: 50 })],
+      ["remote-a-cb", session("working", { agentId: "codebuddy", host: "A", firstSeenAt: 10, updatedAt: 10 })],
+      ["remote-b-claude", session("working", { agentId: "claude-code", host: "B", updatedAt: 80 })],
+    ]);
+    const before = buildSessionSnapshot(sessions);
+    assert.deepStrictEqual(before.groups.map((group) => group.host), ["", "B", "A"]);
+    assert.deepStrictEqual(before.groups.find((group) => group.host === "A").ids,
+      ["remote-a-claude", "remote-a-cb"]);
+
+    sessions.set("local-cb", session("working", { agentId: "codebuddy", firstSeenAt: 1, updatedAt: 600 }));
+    const afterLocalCb = buildSessionSnapshot(sessions);
+    assert.deepStrictEqual(afterLocalCb.groups.map((group) => group.host), ["", "B", "A"]);
+    assert.deepStrictEqual(afterLocalCb.groups.find((group) => group.host === "A").ids,
+      ["remote-a-claude", "remote-a-cb"]);
+    assert.deepStrictEqual(afterLocalCb.groups.find((group) => group.host === "").ids,
+      ["local-cb", "local-claude"]);
+
+    sessions.get("remote-a-cb").updatedAt = 100;
+    const afterActiveA = buildSessionSnapshot(sessions);
+    assert.deepStrictEqual(afterActiveA.groups.map((group) => group.host), ["", "A", "B"]);
+    assert.deepStrictEqual(afterActiveA.groups.find((group) => group.host === "A").ids,
+      ["remote-a-cb", "remote-a-claude"]);
+  });
+
+  it("PR #1454 follow-up: keeps local CodeBuddy group order fixed by firstSeenAt", () => {
+    const sessions = new Map([
+      ["cb-old", session("working", { agentId: "codebuddy", firstSeenAt: 100, updatedAt: 900 })],
+      ["cb-new", session("working", { agentId: "codebuddy", firstSeenAt: 200, updatedAt: 300 })],
+      ["claude", session("working", { agentId: "claude-code", updatedAt: 500 })],
+    ]);
+    const localIds = () => buildSessionSnapshot(sessions)
+      .groups.find((group) => group.host === "").ids;
+    const first = localIds();
+    assert.deepStrictEqual(first, ["cb-new", "cb-old", "claude"]);
+    assert.strictEqual(Math.abs(first.indexOf("cb-new") - first.indexOf("cb-old")), 1);
+
+    sessions.get("cb-old").updatedAt = 300;
+    sessions.get("cb-new").updatedAt = 900;
+    const swapped = localIds();
+    assert.deepStrictEqual(swapped, first);
+    assert.strictEqual(Math.abs(swapped.indexOf("cb-new") - swapped.indexOf("cb-old")), 1);
+  });
+
+  it("PR #1454 follow-up: includes focusUnavailableReason in the snapshot signature", () => {
+    const make = (reason) => buildSessionSnapshot(new Map([
+      ["remote:cb", session("working", {
+        agentId: "codebuddy",
+        rawSessionId: "remote-conversation",
+        codebuddyClient: "CodeBuddyIDE",
+        host: "CVM",
+        profileId: "remote-profile",
+        sourcePid: null,
+      })],
+    ]), {
+      focusHostPlatform: "darwin",
+      getSessionFocusAvailability: () => ({ canFocus: false, reason }),
+    });
+    assert.notStrictEqual(
+      sessionSnapshotSignature(make("local-frontend-codebuddy-not-found")),
+      sessionSnapshotSignature(make("local-frontend-query-failed"))
+    );
   });
 
   it("builds ordered dashboard/menu groups and HUD summary with injected deps", () => {
@@ -792,6 +1021,101 @@ describe("state-session-snapshot builder", () => {
       url: "codex://threads/019e115a-4df2-7ed0-b90e-8e6345aca777",
     });
     assert.strictEqual(byId.get(scopedCodexSessionId).codexSource, "vscode");
+  });
+
+  it("labels extra local Codex profiles and disables account-ambiguous focus targets", () => {
+    const rawSessionId = "codex:shared-raw-id";
+    const personalId = makeSessionKey({ profileId: "local", rawSessionId });
+    const companyId = makeSessionKey({
+      profileId: "local",
+      rawSessionId: `codex-profile:company:${rawSessionId}`,
+    });
+    const snapshot = buildSessionSnapshot(new Map([
+      [personalId, session("working", { agentId: "codex", rawSessionId, sourcePid: 123 })],
+      [companyId, session("working", {
+        agentId: "codex",
+        rawSessionId,
+        codexProfileId: "company",
+        codexProfileLabel: "Company",
+        codexOriginator: "codex_work_desktop",
+        sourcePid: 123,
+      })],
+    ]), { focusHostPlatform: "darwin" });
+    const byId = new Map(snapshot.sessions.map((entry) => [entry.id, entry]));
+
+    assert.equal(byId.get(personalId).canFocus, true);
+    assert.equal(byId.get(companyId).codexProfileLabel, "Company");
+    assert.equal(byId.get(companyId).canFocus, false);
+    assert.equal(byId.get(companyId).focusTarget, null);
+    assert.notEqual(sessionSnapshotSignature(snapshot), sessionSnapshotSignature(buildSessionSnapshot(new Map([
+      [personalId, session("working", { agentId: "codex", rawSessionId, sourcePid: 123 })],
+      [companyId, session("working", {
+        agentId: "codex", rawSessionId, codexProfileId: "company", codexProfileLabel: "Work", sourcePid: 123,
+      })],
+    ]), { focusHostPlatform: "darwin" })));
+  });
+
+  it("passes the reason a Linux terminal cannot be focused on to the renderers", () => {
+    const saved = { XDG_SESSION_TYPE: process.env.XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP: process.env.XDG_CURRENT_DESKTOP };
+    process.env.XDG_SESSION_TYPE = "wayland";
+    process.env.XDG_CURRENT_DESKTOP = "GNOME";
+    try {
+      const snapshot = buildSessionSnapshot(new Map([
+        ["terminal", session("working", { sourcePid: 123 })],
+      ]), { focusHostPlatform: "linux" });
+      assert.strictEqual(snapshot.sessions[0].canFocus, false);
+      assert.strictEqual(snapshot.sessions[0].focusUnavailableReason, "linux-wayland-window-raise");
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it("issue #1001: keeps pane targets focusable after a Wayland session snapshot", () => {
+    const saved = { XDG_SESSION_TYPE: process.env.XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP: process.env.XDG_CURRENT_DESKTOP };
+    process.env.XDG_SESSION_TYPE = "wayland";
+    process.env.XDG_CURRENT_DESKTOP = "GNOME";
+    try {
+      const sessions = new Map([
+        ["tmux-socket", session("working", { sourcePid: 123, tmuxSocket: "/tmp/tmux-1000/default" })],
+        ["tmux-client", session("working", { sourcePid: 124, tmuxClient: "/dev/pts/1" })],
+        ["herdr", session("working", { sourcePid: 125, herdrPaneId: "w1:p1" })],
+        ["editor", session("working", { sourcePid: 126, editor: "code" })],
+        ["plain", session("working", { sourcePid: 127 })],
+        ["bad-herdr", session("working", { sourcePid: 128, herdrPaneId: "--help:x" })],
+        ["remote", session("working", { sourcePid: 129, tmuxSocket: "/tmp/remote-tmux", host: "remote-box" })],
+        ["no-pid", session("working", { tmuxSocket: "/tmp/no-pid-tmux" })],
+        ["headless", session("working", { sourcePid: 130, tmuxClient: "/dev/pts/2", headless: true })],
+        ["sleeping", session("sleeping", { sourcePid: 131, herdrPaneId: "w1:p2" })],
+      ]);
+      for (const options of [{ focusHostPlatform: "linux", osPlatform: "win32" }, { osPlatform: "linux" }]) {
+        const snapshot = buildSessionSnapshot(sessions, options);
+        assert.deepStrictEqual(getFocusableLocalHudSessionIds(snapshot, { osPlatform: "linux" }).sort(), [
+          "editor", "herdr", "tmux-client", "tmux-socket",
+        ]);
+        const byId = new Map(snapshot.sessions.map((entry) => [entry.id, entry]));
+        for (const id of ["tmux-socket", "tmux-client", "herdr", "editor"]) {
+          assert.strictEqual(byId.get(id).canFocus, true, id);
+          assert.strictEqual(byId.get(id).hasPaneFocusTarget, true, id);
+        }
+        for (const id of ["plain", "bad-herdr"]) {
+          assert.strictEqual(byId.get(id).canFocus, false, id);
+          assert.strictEqual(byId.get(id).hasPaneFocusTarget, false, id);
+        }
+        for (const entry of snapshot.sessions) {
+          for (const field of ["tmuxSocket", "tmuxClient", "herdrPaneId"]) {
+            assert.strictEqual(Object.hasOwn(entry, field), false, `${entry.id}: ${field}`);
+          }
+        }
+      }
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
   it("offers the terminal jump for a herdr-hosted session with a Desktop originator (#1139)", () => {
@@ -1479,20 +1803,86 @@ describe("awaiting-activity rows", () => {
         awaitingActivity: true,
         sourcePid: 996,
       })],
+      ["copilot-active", session("working", {
+        agentId: "copilot-cli",
+        awaitingActivity: false,
+        sourcePid: 995,
+      })],
+      // Copilot sends a sessionStart when a conversation is opened or restored.
+      // A PID can own more than one row; only the touched one may reach the HUD.
+      ["copilot-fresh", session("idle", {
+        agentId: "copilot-cli",
+        awaitingActivity: true,
+        sourcePid: 995,
+      })],
     ]), { statePriority: STATE_PRIORITY, focusHostPlatform: "darwin" });
 
     assert.deepStrictEqual(
       snapshot.sessions.map((entry) => entry.id).sort(),
-      ["dsh-active", "dsh-fresh", "kimi-active", "kimi-fresh"],
+      ["copilot-active", "copilot-fresh", "dsh-active", "dsh-fresh", "kimi-active", "kimi-fresh"],
       "the Dashboard still lists both conversations"
     );
     assert.strictEqual(snapshot.sessions.find((entry) => entry.id === "dsh-fresh").hiddenFromHud, true);
     assert.strictEqual(snapshot.sessions.find((entry) => entry.id === "dsh-fresh").canFocus, true);
     assert.strictEqual(snapshot.sessions.find((entry) => entry.id === "kimi-fresh").hiddenFromHud, true);
     assert.strictEqual(snapshot.sessions.find((entry) => entry.id === "kimi-fresh").canFocus, true);
+    assert.strictEqual(snapshot.sessions.find((entry) => entry.id === "copilot-fresh").hiddenFromHud, true);
+    assert.strictEqual(snapshot.sessions.find((entry) => entry.id === "copilot-fresh").canFocus, true);
     assert.deepStrictEqual(
       getFocusableLocalHudSessionIds(snapshot, { osPlatform: "darwin" }),
-      ["dsh-active", "kimi-active"]
+      ["dsh-active", "kimi-active", "copilot-active"]
     );
+  });
+
+  it("keeps a conversation with a pending question in the HUD", () => {
+    const snapshot = buildSessionSnapshot(new Map([
+      ["copilot-pending", session("idle", {
+        agentId: "copilot-cli",
+        awaitingActivity: true,
+        sourcePid: 994,
+      })],
+    ]), {
+      statePriority: STATE_PRIORITY,
+      focusHostPlatform: "darwin",
+      getSessionPresentation: () => ({ pendingAttention: true }),
+    });
+
+    assert.strictEqual(
+      snapshot.sessions.find((entry) => entry.id === "copilot-pending").hiddenFromHud,
+      false,
+      "a pending question outranks the awaiting-activity marker"
+    );
+  });
+
+  it("hides an awaiting-activity conversation only while it stays idle", () => {
+    for (const stateName of ["working", "juggling"]) {
+      const id = `copilot-${stateName}`;
+      const snapshot = buildSessionSnapshot(new Map([
+        [id, session(stateName, {
+          agentId: "copilot-cli",
+          awaitingActivity: true,
+          sourcePid: 993,
+        })],
+      ]), { statePriority: STATE_PRIORITY, focusHostPlatform: "darwin" });
+
+      assert.strictEqual(
+        snapshot.sessions.find((entry) => entry.id === id).hiddenFromHud,
+        false,
+        `a ${stateName} row must stay in the HUD`
+      );
+    }
+  });
+});
+
+
+describe("DeepSeek balance snapshots", () => {
+  it("changes the signature when only the amount changes and resolves the existing agent icon", () => {
+    const make = (amount) => buildSessionSnapshot(new Map(), {
+      accountQuota: [{ host: null, deepseekQuota: { lastSeenAt: 1000,
+        group: { deepseekBalance: { amount, baseline: 100, currency: "CNY", usedPercent: 55 } } } }],
+      getAgentIconUrl: (id) => `icon:${id}`,
+    });
+    assert.notStrictEqual(sessionSnapshotSignature(make(45.20)), sessionSnapshotSignature(make(45.21)));
+    assert.strictEqual(make(45).quotaAgentIcons.deepseekQuota, "icon:deepseek-harness");
   });
 });
