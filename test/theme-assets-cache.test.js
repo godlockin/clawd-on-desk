@@ -83,11 +83,26 @@ describe("theme-assets-cache SVG and raster sync", () => {
     assert.ok(!sanitized.includes("<script"));
     assert.strictEqual(fs.readFileSync(path.join(cacheDir, "spritesheet.webp"), "utf8"), "fake-webp");
     assert.strictEqual(fs.readFileSync(path.join(cacheDir, "nested", "sheet.png"), "utf8"), "fake-png");
-    assert.strictEqual(cacheMeta.version, 3);
+    assert.strictEqual(cacheMeta.version, 5);
     assert.ok(cacheMeta.svgs["idle.svg"]);
     assert.ok(cacheMeta.rasters["spritesheet.webp"]);
     assert.ok(cacheMeta.rasters["nested/sheet.png"]);
     assert.ok(!cacheMeta.rasters["#frame"]);
+  });
+
+  it("sanitizes SVGs whose extension is not lower case", () => {
+    const fixture = makeFixture("upper-case-svg", {
+      "idle.SVG": '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect/></svg>',
+    });
+
+    const cacheDir = resolveExternalAssetsDir(fixture.themeId, fixture.themeDir, {
+      themeCacheDir: fixture.themeCacheDir,
+    });
+
+    assert.strictEqual(
+      fs.readFileSync(path.join(cacheDir, "idle.SVG"), "utf8"),
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'
+    );
   });
 
   it("rewrites SVGs cached under the v2 meta, which lost the XML declaration's closing ?", () => {
@@ -107,7 +122,87 @@ describe("theme-assets-cache SVG and raster sync", () => {
     resolveExternalAssetsDir(fixture.themeId, fixture.themeDir, { themeCacheDir: fixture.themeCacheDir });
 
     assert.ok(fs.readFileSync(path.join(cacheDir, "idle.svg"), "utf8").startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
-    assert.strictEqual(readCacheMeta(fixture.themeCacheDir, fixture.themeId).version, 3);
+    assert.strictEqual(readCacheMeta(fixture.themeCacheDir, fixture.themeId).version, 5);
+  });
+
+  it("invalidates v3 SVG caches so processing instructions are removed", () => {
+    const fixture = makeFixture("v3-cache", {
+      "idle.svg": [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<?xml-stylesheet href="https://bad.example/theme.css"?>',
+        '<svg xmlns="http://www.w3.org/2000/svg"/>',
+      ].join("\n"),
+    });
+    const stat = fs.statSync(path.join(fixture.assetsDir, "idle.svg"));
+    const cacheDir = path.join(fixture.themeCacheDir, fixture.themeId, "assets");
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(cacheDir, "idle.svg"),
+      '<?xml version="1.0" encoding="UTF-8"?>\n<?xml-stylesheet href="https://bad.example/theme.css"?>\n<svg/>',
+      "utf8"
+    );
+    fs.writeFileSync(path.join(fixture.themeCacheDir, fixture.themeId, ".cache-meta.json"), JSON.stringify({
+      version: 3,
+      svgs: { "idle.svg": { mtime: stat.mtimeMs, size: stat.size } },
+      rasters: {},
+    }), "utf8");
+
+    resolveExternalAssetsDir(fixture.themeId, fixture.themeDir, { themeCacheDir: fixture.themeCacheDir });
+
+    const sanitized = fs.readFileSync(path.join(cacheDir, "idle.svg"), "utf8");
+    assert.ok(!sanitized.includes("xml-stylesheet"), sanitized);
+    assert.ok(!sanitized.includes("bad.example"), sanitized);
+    assert.strictEqual(readCacheMeta(fixture.themeCacheDir, fixture.themeId).version, 5);
+  });
+
+  it("removes SVGs of an older sanitizer that this version did not rewrite", () => {
+    const clean = '<svg xmlns="http://www.w3.org/2000/svg"/>';
+    const fixture = makeFixture("outdated-cache", { "idle.svg": clean, "broken.svg": clean });
+    const cacheDir = path.join(fixture.themeCacheDir, fixture.themeId, "assets");
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const svgs = {};
+    for (const file of ["idle.svg", "broken.svg", "no-source.svg"]) {
+      fs.writeFileSync(path.join(cacheDir, file), "<svg><script>alert(1)</script></svg>", "utf8");
+      svgs[file] = { mtime: 1, size: 1 };
+    }
+    fs.writeFileSync(
+      path.join(fixture.themeCacheDir, fixture.themeId, ".cache-meta.json"),
+      JSON.stringify({ version: 4, svgs, rasters: {} }),
+      "utf8"
+    );
+    const readFileSync = fs.readFileSync;
+    mock.method(console, "error", () => {});
+    mock.method(fs, "readFileSync", (file, ...args) => {
+      if (file === path.join(fixture.assetsDir, "broken.svg")) throw new Error("unreadable");
+      return readFileSync(file, ...args);
+    });
+
+    resolveExternalAssetsDir(fixture.themeId, fixture.themeDir, { themeCacheDir: fixture.themeCacheDir });
+
+    assert.deepStrictEqual(fs.readdirSync(cacheDir), ["idle.svg"]);
+    assert.strictEqual(readFileSync(path.join(cacheDir, "idle.svg"), "utf8"), clean);
+    assert.deepStrictEqual(Object.keys(readCacheMeta(fixture.themeCacheDir, fixture.themeId).svgs), ["idle.svg"]);
+  });
+
+  it("removes a cached SVG without an entry on a later load when it was in use before", () => {
+    const fixture = makeFixture("busy-cache", { "idle.svg": '<svg xmlns="http://www.w3.org/2000/svg"/>' });
+    const cacheDir = path.join(fixture.themeCacheDir, fixture.themeId, "assets");
+    const load = () => resolveExternalAssetsDir(fixture.themeId, fixture.themeDir, { themeCacheDir: fixture.themeCacheDir });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    // No meta file at all, and an extension the lower-case check would miss.
+    fs.writeFileSync(path.join(cacheDir, "old.SVG"), "<svg><script>alert(1)</script></svg>", "utf8");
+    mock.method(console, "error", () => {});
+    const busy = mock.method(fs, "rmSync", () => {
+      throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    });
+
+    load();
+    assert.ok(busy.mock.calls.some((call) => call.arguments[0] === path.join(cacheDir, "old.SVG")));
+    assert.ok(fs.existsSync(path.join(cacheDir, "old.SVG")));
+
+    busy.mock.restore();
+    load();
+    assert.deepStrictEqual(fs.readdirSync(cacheDir), ["idle.svg"]);
   });
 
   it("rejects missing SVG raster dependencies in strict mode", () => {
@@ -173,6 +268,11 @@ describe("theme-assets-cache SVG and raster sync", () => {
       "<svg xmlns=\"http://www.w3.org/2000/svg\"><image href=\"b.webp\"/></svg>",
       "utf8"
     );
+    // The rewrite keeps the file size, and the cache keys SVGs on mtime + size.
+    // Two writes this close can share an mtime on filesystems with coarse
+    // timestamps, so move it forward to make the change visible every time.
+    const rewrittenAt = new Date(Date.now() + 60_000);
+    fs.utimesSync(path.join(fixture.assetsDir, "idle.svg"), rewrittenAt, rewrittenAt);
     resolveExternalAssetsDir(fixture.themeId, fixture.themeDir, {
       themeCacheDir: fixture.themeCacheDir,
       strict: true,
@@ -213,7 +313,7 @@ describe("theme-assets-cache SVG and raster sync", () => {
     const sanitized = fs.readFileSync(path.join(cacheAssetsDir, "idle.svg"), "utf8");
     const cacheMeta = readCacheMeta(fixture.themeCacheDir, fixture.themeId);
 
-    assert.strictEqual(cacheMeta.version, 3);
+    assert.strictEqual(cacheMeta.version, 5);
     assert.ok(cacheMeta.svgs["idle.svg"]);
     assert.ok(cacheMeta.rasters["spritesheet.webp"]);
     assert.ok(sanitized.includes("<image"));

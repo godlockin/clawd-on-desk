@@ -9,6 +9,7 @@ const motionStage = document.getElementById("pet-motion-stage") || container;
 const assetDirectionStage = document.getElementById("pet-asset-direction-stage") || container;
 const mediaLayer = document.getElementById("pet-media-layer") || container;
 const accessoryLayer = document.getElementById("pet-accessory-layer") || container;
+const mouthAccessoryLayer = document.getElementById("pet-mouth-accessory-layer") || container;
 const particleLayer = document.getElementById("pet-particle-layer") || container;
 const accessoryEl = document.getElementById("clawd-accessory");
 const mouthAccessoryEl = document.getElementById("clawd-mouth-accessory");
@@ -34,20 +35,22 @@ const DISCRETE_SAMPLING_MAX_RETRIES = 60;
 // sampler on the same document (a retry that raced the first pass, a duplicate
 // commit callback) would otherwise snap an already-snapped duration again.
 const discreteSampledDocuments = new WeakSet();
+const discreteSamplingFollowByDocument = new WeakMap();
+// The zoom cancelDisplayScaleForCompositor wrote into each SVG document.
+const displayScaleZoomByDocument = new WeakMap();
+// Same settle time main.js gives display-metrics-changed, which arrives in bursts too.
+const DISPLAY_SCALE_RELOAD_DEBOUNCE_MS = 400;
 const WAKE_OBJECT_RELOAD_RETRIES = 1;
 const LOW_POWER_PAUSE_STYLE_ID = "clawd-low-power-pause-svg";
-// Deep sleep can sit on screen all night, so those states always pause: the
-// user's low-power switch is about optional idle states, not about burning CPU
-// on a sleeping pose.
+// Deep sleep can sit on screen all night, so those states pause by default:
+// the user's low-power switch is about optional idle states, not about burning
+// CPU on a sleeping pose. The only exception is the opt-in "deep sleep plays on
+// AC" switch, and only while the pet is visible and on external power.
 const DEEP_SLEEP_PAUSE_STATES = new Set(["collapsing", "sleeping"]);
+// navigator.getBattery() normally answers at once; past this the power source
+// counts as unknown (deep sleep stays paused) and the failure is logged.
+const POWER_SOURCE_READ_TIMEOUT_MS = 5000;
 const LOW_POWER_OPTIONAL_PAUSE_STATES = new Set(["idle", "mini-idle", "dozing"]);
-// Mirrors the set in src/tick.js (the main process keeps its own copy). Keep
-// this as the union of both policies even though the renderer now consults the
-// split sets directly.
-const LOW_POWER_PAUSE_STATES = new Set([
-  ...LOW_POWER_OPTIONAL_PAUSE_STATES,
-  ...DEEP_SLEEP_PAUSE_STATES,
-]);
 const LOW_POWER_BOUNDARY_EPSILON_MS = 80;
 const CLOUDLING_POINTER_BRIDGE_STATES = new Set(["idle", "mini-idle", "mini-peek"]);
 const CODEX_PET_VISUAL_BY_FILE = Object.freeze({
@@ -64,8 +67,21 @@ const CODEX_PET_VISUAL_BY_FILE = Object.freeze({
   "codex-pet-drag-directional-loop.svg": "drag-directional",
 });
 let lowPowerIdleMode = false;
+let deepSleepAnimationOnAc = false;
+// true = on AC (or no battery / backend default), false = on battery,
+// null = no reading yet or the read failed. Only true lets deep sleep play.
+let powerSourceOnAc = null;
+let powerSourceReadStarted = false;
+let powerSourceManager = null;
+let powerSourceReadTimer = null;
+let powerSourceFailureLogged = false;
+// The last applied verdict from computeDeepSleepPlaybackAllowed(), updated by
+// applyDeepSleepPlaybackPolicy().
+let deepSleepPlaybackAllowed = false;
 let lowPowerIdlePauseTimer = null;
+let displayScaleReloadTimer = null;
 let lowPowerSvgPaused = false;
+let petHidden = false;
 let lastSystemWakeId = null;
 let lastSystemWakeStatus = null;
 let pendingSystemWakeId = null;
@@ -74,10 +90,14 @@ let queuedSystemWakeReplayTimer = null;
 let _lowPowerStaticImageOverrides = {};
 let _petTintPayload = { id: "none", filter: "" };
 let _petTintSupported = false;
+let _petOutfit = null;
 const ACCESSORY_SLOT_NAMES = Object.freeze(["head", "mouth"]);
-function createAccessorySlotRuntime(element) {
+const ACCESSORY_SMIL_RATE = 12;
+function createAccessorySlotRuntime(element, layer) {
   return {
     element,
+    layer: layer || null,
+    layerOrder: null,
     supported: false,
     attachments: null,
     payload: { id: "none", assetFile: null, aspect: 1, widthScale: 1, offsetY: 0 },
@@ -87,6 +107,9 @@ function createAccessorySlotRuntime(element) {
     assetLoadTimer: null,
     assetWaiters: [],
     raf: null,
+    followTimer: null,
+    smilTimer: null,
+    smilTick: null,
     lastLayout: null,
     followKey: null,
     pausedRoot: null,
@@ -95,8 +118,8 @@ function createAccessorySlotRuntime(element) {
   };
 }
 const _accessorySlots = {
-  head: createAccessorySlotRuntime(accessoryEl),
-  mouth: createAccessorySlotRuntime(mouthAccessoryEl),
+  head: createAccessorySlotRuntime(accessoryEl, accessoryLayer),
+  mouth: createAccessorySlotRuntime(mouthAccessoryEl, mouthAccessoryLayer),
 };
 let _accessoryThemeId = null;
 let _lastAccessoryGeneration = 0;
@@ -131,6 +154,7 @@ function initWithConfig(cfg) {
   );
   _lowPowerStaticImageOverrides = (tc.rendering && tc.rendering.lowPowerStaticImageOverrides) || {};
   _petTintSupported = tc.petTintSupported === true;
+  _petOutfit = tc.petOutfitPayload?.standing ? tc.petOutfitPayload : null;
   if (Object.prototype.hasOwnProperty.call(tc, "petTintPayload")) {
     _petTintPayload = normalizePetTintPayload(tc.petTintPayload);
   }
@@ -203,6 +227,7 @@ function initWithConfig(cfg) {
   applyObjectScaleStyle(pendingNext, getObjectSvgName(pendingNext), null);
   for (const slotName of ACCESSORY_SLOT_NAMES) {
     const slot = _accessorySlots[slotName];
+    setAccessoryLayerOrder(slotName, false);
     if (slot.supported && slot.payload.id !== "none") ensureAccessoryAsset(slotName);
   }
 }
@@ -276,16 +301,75 @@ function setSvgRootLowPowerPaused(root, paused) {
   }
 }
 
+function stopAccessorySmilClock(slot) {
+  slot.smilTick = null;
+  if (slot.smilTimer != null) clearInterval(slot.smilTimer);
+  slot.smilTimer = null;
+}
+
+// A standalone SMIL update between follow frames makes the page produce an
+// extra frame, and on macOS it can interrupt JS animation tracking (#1461).
+// Reuse the slot's existing frames when fast enough. Static and slow poses
+// still need their own clock.
+function syncAccessorySmilDriver(slot) {
+  if (!slot.smilTick) return;
+  const rate = _discreteSampling.get(currentDisplayedSvg);
+  if (slot.followKey && (rate == null || rate >= 2 * ACCESSORY_SMIL_RATE)) {
+    if (slot.smilTimer != null) clearInterval(slot.smilTimer);
+    slot.smilTimer = null;
+  } else if (slot.smilTimer == null) {
+    slot.smilTimer = setInterval(slot.smilTick, 1000 / ACCESSORY_SMIL_RATE);
+  }
+}
+
+function startAccessorySmilClock(slot, root) {
+  stopAccessorySmilClock(slot);
+  try {
+    if (!root.querySelectorAll("animate, animateTransform, animateMotion, set").length) return;
+    root.pauseAnimations();
+    // SVG time is single precision; accumulating small steps loses time as
+    // the document ages. A fresh anchor also excludes time spent hidden.
+    const anchorTime = root.getCurrentTime();
+    const anchorNow = performance.now();
+    let lastStep = 0;
+    const tick = (now) => {
+      if (slot.smilTick !== tick) return;
+      const elapsed = (now ?? performance.now()) - anchorNow;
+      const step = Math.floor(elapsed * ACCESSORY_SMIL_RATE / 1000);
+      if (slot.smilTimer == null && step <= lastStep) return;
+      // Both drivers record lastStep so switching between them never rewinds.
+      lastStep = step;
+      try {
+        // Follow frames advance to grid points so each smoke step is a full 1/12s.
+        root.setCurrentTime(slot.smilTimer == null
+          ? anchorTime + step / ACCESSORY_SMIL_RATE
+          : anchorTime + elapsed / 1000);
+      } catch {
+        stopAccessorySmilClock(slot);
+      }
+    };
+    slot.smilTick = tick;
+    syncAccessorySmilDriver(slot);
+  } catch {
+    stopAccessorySmilClock(slot);
+  }
+}
+
 function setAccessorySvgLowPowerPaused(slotName, paused) {
   const slot = _accessorySlots[slotName];
   if (!slot || !slot.element || slot.element.tagName !== "OBJECT") return false;
   const root = getObjectSvgRoot(slot.element);
-  if (!root) return false;
+  if (!root) {
+    stopAccessorySmilClock(slot);
+    return false;
+  }
   const next = !!paused;
   if (slot.pausedRoot === root && slot.documentPaused === next) return true;
   if (!setSvgRootLowPowerPaused(root, next)) return false;
   slot.pausedRoot = root;
   slot.documentPaused = next;
+  if (next) stopAccessorySmilClock(slot);
+  else startAccessorySmilClock(slot, root);
   return true;
 }
 
@@ -293,7 +377,7 @@ function syncAccessorySvgLowPowerPaused(paused) {
   for (const slotName of ACCESSORY_SLOT_NAMES) {
     const slot = getAccessorySlot(slotName);
     const hidden = !!(slot && slot.element && slot.element.style.display === "none");
-    setAccessorySvgLowPowerPaused(slotName, paused || hidden);
+    setAccessorySvgLowPowerPaused(slotName, paused || petHidden || hidden);
   }
 }
 
@@ -306,9 +390,13 @@ function setCurrentScriptedSvgLowPowerPaused(paused) {
   } catch {}
 }
 
+function computeDeepSleepPlaybackAllowed() {
+  return deepSleepAnimationOnAc && powerSourceOnAc === true && !petHidden;
+}
+
 function shouldPauseAnimationsForState(state) {
-  return DEEP_SLEEP_PAUSE_STATES.has(state)
-    || (lowPowerIdleMode && LOW_POWER_OPTIONAL_PAUSE_STATES.has(state));
+  if (DEEP_SLEEP_PAUSE_STATES.has(state)) return !deepSleepPlaybackAllowed;
+  return lowPowerIdleMode && LOW_POWER_OPTIONAL_PAUSE_STATES.has(state);
 }
 
 function shouldPauseForLowPower() {
@@ -327,6 +415,7 @@ function setLowPowerSvgPaused(paused) {
   if (next) {
     _cancelLayerAnimLoop();
     for (const slotName of ACCESSORY_SLOT_NAMES) cancelAccessoryFollow(slotName);
+    cancelJugglingFrontLoop();
   } else {
     refreshAccessoryLayout();
   }
@@ -473,6 +562,126 @@ function setLowPowerIdleMode(enabled) {
   // Re-evaluate either way: turning the switch off must still keep deep sleep
   // paused, while optional idle states resume.
   scheduleLowPowerIdlePause();
+}
+
+// A theme's static deep-sleep substitute (Cloudling) is chosen when main's
+// state request is rendered, so a policy flip while the pose is on screen has
+// to ask main to re-send it. Only ask when the shown asset is the wrong one:
+// re-rendering cancels any reaction, and a reaction gets the right asset from
+// the state main re-sends when it ends.
+function requestLowPowerVisualRefreshIfStale() {
+  if (isReacting || isDragReacting) return false;
+  const state = currentState;
+  if (!DEEP_SLEEP_PAUSE_STATES.has(state)) return false;
+  const override = _lowPowerStaticImageOverrides && _lowPowerStaticImageOverrides[state];
+  if (!override || !override.from || !override.to) return false;
+  const shown = pendingNext ? pendingSvgFile : currentDisplayedSvg;
+  const wanted = shouldPauseAnimationsForState(state) ? override.to : override.from;
+  // Anything else on screen (a reaction, another pose) is left alone.
+  const showsThisPose = shown === override.from || shown === override.to;
+  if (!showsThisPose || shown === wanted) return false;
+  if (!window.electronAPI || typeof window.electronAPI.requestLowPowerVisualRefresh !== "function") return false;
+  window.electronAPI.requestLowPowerVisualRefresh({ state, file: override.from });
+  return true;
+}
+
+function applyDeepSleepPlaybackPolicy() {
+  const next = computeDeepSleepPlaybackAllowed();
+  if (next === deepSleepPlaybackAllowed) return;
+  deepSleepPlaybackAllowed = next;
+  if (!DEEP_SLEEP_PAUSE_STATES.has(currentState)) return;
+  // Allowed: resume now and drop any pending pause timer. Disallowed: the
+  // current pose starts the normal pause path (grace period, then the next
+  // loop boundary) instead of freezing on an arbitrary frame.
+  scheduleLowPowerIdlePause();
+  requestLowPowerVisualRefreshIfStale();
+}
+
+function logPowerSourceFailureOnce(reason, err) {
+  if (powerSourceFailureLogged) return;
+  powerSourceFailureLogged = true;
+  try {
+    console.warn(`Clawd: power source unavailable (${reason}); deep sleep stays paused.`, err ? String(err) : "");
+  } catch {}
+}
+
+function readPowerSourceFromManager(manager) {
+  // Chromium reports charging=true for "on AC", "no battery" and "the
+  // platform query failed" alike, so all of them count as on AC.
+  return manager && typeof manager.charging === "boolean" ? manager.charging : null;
+}
+
+function setPowerSourceOnAc(value) {
+  powerSourceOnAc = value === true ? true : (value === false ? false : null);
+  applyDeepSleepPlaybackPolicy();
+}
+
+function handleChargingChange() {
+  setPowerSourceOnAc(readPowerSourceFromManager(powerSourceManager));
+}
+
+function startPowerSourceWatch() {
+  if (!deepSleepAnimationOnAc || powerSourceReadStarted) return;
+  powerSourceReadStarted = true;
+  // A definite failure below releases this, so the next time the switch is
+  // turned on reads again. A timeout does not: that read is still pending and
+  // its late answer still counts.
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  if (!nav || typeof nav.getBattery !== "function") {
+    powerSourceReadStarted = false;
+    logPowerSourceFailureOnce("getBattery-missing");
+    return;
+  }
+  powerSourceReadTimer = setTimeout(() => {
+    powerSourceReadTimer = null;
+    // Still null, so deep sleep is already paused; a late answer still counts.
+    if (!powerSourceManager) logPowerSourceFailureOnce("getBattery-timeout");
+  }, POWER_SOURCE_READ_TIMEOUT_MS);
+  let pending;
+  try {
+    pending = Promise.resolve(nav.getBattery());
+  } catch (err) {
+    pending = Promise.reject(err);
+  }
+  pending.then((manager) => {
+    if (powerSourceReadTimer) {
+      clearTimeout(powerSourceReadTimer);
+      powerSourceReadTimer = null;
+    }
+    if (!manager || typeof manager.addEventListener !== "function") {
+      powerSourceReadStarted = false;
+      logPowerSourceFailureOnce("getBattery-invalid");
+      return;
+    }
+    powerSourceManager = manager;
+    manager.addEventListener("chargingchange", handleChargingChange);
+    handleChargingChange();
+  }, (err) => {
+    if (powerSourceReadTimer) {
+      clearTimeout(powerSourceReadTimer);
+      powerSourceReadTimer = null;
+    }
+    powerSourceReadStarted = false;
+    logPowerSourceFailureOnce("getBattery-rejected", err);
+  });
+}
+
+// Blink hands back one BatteryManager whose `charging` is the last value it
+// received, so right after a wake (or un-hide) this may still be stale. It is
+// only a cheap re-check that never waits; the chargingchange event that
+// follows is what actually corrects a stale value.
+function recheckPowerSource() {
+  if (!deepSleepAnimationOnAc || !powerSourceManager) return;
+  handleChargingChange();
+}
+
+function setDeepSleepAnimationOnAc(enabled) {
+  deepSleepAnimationOnAc = !!enabled;
+  if (deepSleepAnimationOnAc) {
+    startPowerSourceWatch();
+    recheckPowerSource();
+  }
+  applyDeepSleepPlaybackPolicy();
 }
 
 function isSvgFile(file) {
@@ -700,10 +909,22 @@ initWithConfig(tc);
 window.electronAPI.onThemeConfig((newConfig) => {
   // Clean up layered tracking before reinitializing
   _cleanupLayeredTracking();
+  cancelReleaseCheck();
   cancelPendingSwap("theme-config");
   clearAllAccessoryRuntimes({ clearAsset: true });
+  const previousOutfit = _petOutfit;
   initWithConfig(newConfig);
+  if (previousOutfit || _petOutfit) {
+    const sameAsset = currentDisplayedAssetUrl === getAssetUrl(currentDisplayedSvg);
+    applyOutfitToObject(clawdEl, currentDisplayedSvg, sameAsset ? _petOutfit : null);
+    if (eyeTarget) applyEyeMove(lastEyeDx, lastEyeDy);
+  }
   applyPetTintToAllMedia();
+  if (!currentDisplayedSvg) {
+    currentIdleSvg = _initialIdleSvg;
+    firstFrameAttempts = 0;
+    scheduleFirstFrameRecovery();
+  }
 });
 
 window.electronAPI.onViewportOffset((offsetY) => {
@@ -712,6 +933,36 @@ window.electronAPI.onViewportOffset((offsetY) => {
 
 window.electronAPI.onViewportOffsetX((offsetX) => {
   setViewportOffsetX(offsetX);
+});
+
+function applyOutfitToObject(element, file, outfit, attempt = 0) {
+  if (element?.tagName !== "OBJECT" || !globalThis.petOutfit) return;
+  try {
+    const doc = element.contentDocument;
+    if (doc?.documentElement?.localName === "svg") {
+      globalThis.petOutfit.apply(doc, file, outfit, _eyeIds.eyes);
+    } else if (outfit && attempt < EYE_ATTACH_MAX_ATTEMPTS) {
+      // As with eye tracking, load may precede contentDocument availability.
+      setTimeout(() => {
+        if (element !== clawdEl || outfit !== _petOutfit) return;
+        applyOutfitToObject(element, file, outfit, attempt + 1);
+        if (eyeTarget) applyEyeMove(lastEyeDx, lastEyeDy);
+      }, EYE_ATTACH_RETRY_MS);
+    }
+  } catch (error) {
+    console.warn("Clawd: cannot apply outfit to", file, error.message);
+  }
+}
+
+window.electronAPI.onPetOutfitChange?.((payload) => {
+  if (!payload || payload.themeId !== _accessoryThemeId) return;
+  const next = payload.standing ? payload : null;
+  if (next?.id === _petOutfit?.id) return;
+  _petOutfit = next;
+  applyOutfitToObject(clawdEl, currentDisplayedSvg, next);
+  if (eyeTarget) applyEyeMove(lastEyeDx, lastEyeDy);
+  applyPetTintToAllMedia();
+  refreshPetMediaChannel();
 });
 
 // ── Pet color tint ──
@@ -745,11 +996,12 @@ function applyPetTintToElement(element) {
     && element.classList
     && element.classList.contains("clawd-img");
   if (!isPetObject && !isPetImg) return;
-  element.style.filter = _petTintSupported ? _petTintPayload.filter : "";
+  element.style.filter = _petTintSupported && !_petOutfit ? _petTintPayload.filter : "";
 }
 
 function applyPetTintToAllMedia() {
   for (const element of getPetMediaElements()) applyPetTintToElement(element);
+  applyPetTintToJugglingFront();
 }
 
 function setPetTintPayload(payload) {
@@ -792,17 +1044,44 @@ function getAccessorySlot(slotName) {
   return _accessorySlots[slotName] || null;
 }
 
-function cancelAccessoryFollow(slotName) {
-  const slot = getAccessorySlot(slotName);
-  if (!slot) return;
+// Stops the follow frames without choosing a SMIL driver. Callers sync the
+// driver themselves, after deciding whether follow frames will resume.
+function clearAccessoryFollow(slot) {
   if (slot.raf != null) {
     cancelAnimationFrame(slot.raf);
     slot.raf = null;
   }
+  if (slot.followTimer != null) {
+    clearTimeout(slot.followTimer);
+    slot.followTimer = null;
+  }
   slot.followKey = null;
 }
 
-function hideAccessory(slotName) {
+function cancelAccessoryFollow(slotName) {
+  const slot = getAccessorySlot(slotName);
+  if (!slot) return;
+  clearAccessoryFollow(slot);
+  syncAccessorySmilDriver(slot);
+}
+
+// Per-file layer order: a descriptor may ask for its slot layer to paint
+// behind the pet media. Wide-brim headwear would otherwise cover sprite-drawn
+// effects that rise above the head (e.g. the idle-reading thought bits).
+// Negative z-index keeps the element in the same stacking context while
+// stacking it below the (auto z-index) pet media layer.
+function setAccessoryLayerOrder(slotName, behind) {
+  const slot = getAccessorySlot(slotName);
+  // The container is only a fallback host when the real slot layer is absent;
+  // never restack the whole pet container.
+  if (!slot || !slot.layer || slot.layer === container || !slot.layer.style) return;
+  const wanted = behind ? "-1" : "";
+  if (slot.layerOrder === wanted) return;
+  slot.layerOrder = wanted;
+  slot.layer.style.zIndex = wanted;
+}
+
+function hideAccessory(slotName, { syncFront = true } = {}) {
   const slot = getAccessorySlot(slotName);
   if (!slot) return;
   cancelAccessoryFollow(slotName);
@@ -819,6 +1098,8 @@ function hideAccessory(slotName) {
   // Hidden document-backed accessories must not keep advancing their SMIL
   // timeline behind a sprite that declares the slot hidden.
   setAccessorySvgLowPowerPaused(slotName, true);
+  // A layout refresh already syncs after visiting its requested slots.
+  if (slotName === "head" && syncFront) syncJugglingFrontLayer();
 }
 
 function clearAccessoryAssetLoadTimer(slotName) {
@@ -842,12 +1123,13 @@ function flushAccessoryAssetWaiters(slotName) {
 function clearAccessoryRuntime(slotName, options = {}) {
   const slot = getAccessorySlot(slotName);
   if (!slot) return;
+  setAccessoryLayerOrder(slotName, false);
   hideAccessory(slotName);
   slot.diagnostics.clear();
   if (!options.clearAsset) return;
   clearAccessoryAssetLoadTimer(slotName);
   if (slot.element) {
-    setAccessorySvgLowPowerPaused(slotName, false);
+    // Clearing data on a hidden object can retain its document, so leave it paused.
     slot.element.onload = null;
     slot.element.onerror = null;
     try {
@@ -925,7 +1207,7 @@ function ensureAccessoryAsset(slotName) {
     clearAccessoryAssetLoadTimer(slotName);
     slot.assetReady = true;
     slot.assetSettled = true;
-    if (lowPowerSvgPaused) setAccessorySvgLowPowerPaused(slotName, true);
+    if (lowPowerSvgPaused || petHidden) setAccessorySvgLowPowerPaused(slotName, true);
     refreshAccessoryLayout(slotName);
     flushAccessoryAssetWaiters(slotName);
   };
@@ -1031,6 +1313,21 @@ function computeStaticAccessoryLayout(context) {
   });
 }
 
+// getCTM() answers in the nested document's CSS pixels, and the root zoom makes
+// those 1 / zoom times as many as the page's.
+function scaleCtmToPagePixels(matrix, svgDoc) {
+  const zoom = displayScaleZoomByDocument.get(svgDoc);
+  if (!zoom) return matrix;
+  return {
+    a: matrix.a * zoom,
+    b: matrix.b * zoom,
+    c: matrix.c * zoom,
+    d: matrix.d * zoom,
+    e: matrix.e * zoom,
+    f: matrix.f * zoom,
+  };
+}
+
 function computeFollowAccessoryLayout(context) {
   if (!accessoryLayout || typeof accessoryLayout.computeDynamicAccessoryLayout !== "function") return null;
   const followTarget = context.descriptor.followTarget;
@@ -1043,6 +1340,7 @@ function computeFollowAccessoryLayout(context) {
     const doc = context.media.contentDocument;
     target = doc && doc.getElementById(followTarget.id);
     matrix = target && typeof target.getCTM === "function" ? target.getCTM() : null;
+    if (matrix) matrix = scaleCtmToPagePixels(matrix, doc);
   } catch {
     return null;
   }
@@ -1076,11 +1374,39 @@ function applyAccessoryLayout(context, layout) {
   }
   slot.element.style.filter = "none";
   // hideAccessory() pauses object-backed assets. Restore this document to the
-  // global low-power state before making it visible again.
-  setAccessorySvgLowPowerPaused(context.slotName, lowPowerSvgPaused);
+  // page's pause state before making it visible again.
+  setAccessorySvgLowPowerPaused(context.slotName, lowPowerSvgPaused || petHidden);
   slot.element.style.visibility = "visible";
   slot.element.style.display = "block";
   return true;
+}
+
+function getSampledMediaDelayMs(media) {
+  try {
+    const doc = media.contentDocument;
+    const sampled = doc && discreteSamplingFollowByDocument.get(doc);
+    if (!sampled || _useLayeredTracking) return null;
+    // Cursor tracking moves the body through a transition between grid points.
+    // A one-shot that stays in the list after it finished no longer moves it.
+    const bodyAnimations = bodyTarget && bodyTarget.ownerDocument === doc
+      ? bodyTarget.getAnimations()
+      : [];
+    if (bodyAnimations.some((entry) => entry.playState !== "finished")) return null;
+    const { animation, oneShots, stepMs } = sampled;
+    // One-shot entrances move the document until they land; afterwards the
+    // grid is the only thing still changing the picture.
+    if (oneShots.some((oneShot) => oneShot.playState !== "finished")) return null;
+    if (animation.playState !== "running" || !Number.isFinite(animation.startTime)) return null;
+    return stepMs - (animation.currentTime % stepMs);
+  } catch {
+    return null;
+  }
+}
+
+function canIgnoreUntargetedEyeMove() {
+  return _accessorySlots.mouth.smilTick != null && _accessorySlots.mouth.smilTimer == null
+    && !tracksEyesForFile(currentDisplayedState, currentDisplayedSvg)
+    && !_useLayeredTracking && !getJugglingFrontMedia();
 }
 
 function accessoryFollowTick(slotName, expectedKey) {
@@ -1109,35 +1435,315 @@ function accessoryFollowTick(slotName, expectedKey) {
     return;
   }
   applyAccessoryLayout(context, layout);
-  slot.raf = requestAnimationFrame(() => accessoryFollowTick(slotName, expectedKey));
+  if (slot.smilTimer == null && slot.smilTick) slot.smilTick(document.timeline?.currentTime);
+  const delayMs = getSampledMediaDelayMs(context.media);
+  if (delayMs != null) {
+    slot.followTimer = setTimeout(() => {
+      slot.followTimer = null;
+      slot.raf = requestAnimationFrame(() => accessoryFollowTick(slotName, expectedKey));
+    }, delayMs);
+  } else {
+    slot.raf = requestAnimationFrame(() => accessoryFollowTick(slotName, expectedKey));
+  }
 }
 
 function startAccessoryFollow(context) {
   const { slotName, slot } = context;
   const follow = context.descriptor.followTarget;
-  if (!follow || shouldSuppressPassiveTrackingForLowPower()) return;
+  if (!follow || petHidden || shouldSuppressPassiveTrackingForLowPower()) return;
   const key = `${context.file}|${slot.payload.id}|${follow.id}`;
-  cancelAccessoryFollow(slotName);
+  clearAccessoryFollow(slot);
   slot.followKey = key;
+  syncAccessorySmilDriver(slot);
   slot.raf = requestAnimationFrame(() => accessoryFollowTick(slotName, key));
 }
 
-function refreshAccessoryLayout(slotName = null) {
-  if (!slotName) {
-    for (const name of ACCESSORY_SLOT_NAMES) refreshAccessoryLayout(name);
+// ── Juggling front layer ─────────────────────────────────────────────────
+// Only the built-in Clawd scene shares its ball geometry with this copy.
+// Clawd uses no media fades here, so one committed document drives the layer.
+const JUGGLING_SOURCE_URL = "../assets/svg/clawd-working-juggling.svg";
+const JUGGLING_FRONT_URL = "../assets/juggling/clawd-juggling-front.svg";
+// Allow a slow cold load. On timeout, the original balls keep playing behind
+// the hat until a new media commit can try the copy again.
+const JUGGLING_FRONT_LOAD_TIMEOUT_MS = 3000;
+const jugglingFront = {
+  media: null,
+  sourceDocument: null,
+  targetLoaded: false,
+  target: null,
+  visible: false,
+  failed: null,
+  token: 0,
+  loadToken: null,
+  timer: null,
+  raf: null,
+  waitStartedAt: null,
+  transforms: [],
+};
+
+function getJugglingFrontLayer() {
+  return document.getElementById("pet-balls-layer");
+}
+
+function getJugglingFrontObject() {
+  return document.getElementById("clawd-balls");
+}
+
+function headAccessoryVisibleNow() {
+  const slot = getAccessorySlot("head");
+  if (!slot || !slot.supported || !slot.element || !slot.assetReady) return false;
+  if (!slot.payload || slot.payload.id === "none" || !slot.payload.assetFile) return false;
+  // The page hides descendants via CSS. Keep the binding while the hat itself
+  // is still laid out, so resizing a hidden pet doesn't reload the copy.
+  const { visibility, display } = slot.element.style;
+  return visibility !== "hidden" && display !== "none";
+}
+
+function getJugglingFrontMedia() {
+  if (!clawdEl || clawdEl.tagName !== "OBJECT" || !clawdEl.isConnected) return null;
+  if (currentDisplayedAssetUrl !== JUGGLING_SOURCE_URL || jugglingFront.failed === clawdEl) return null;
+  return headAccessoryVisibleNow() ? clawdEl : null;
+}
+
+function shouldPauseJugglingFront() {
+  return petHidden || document.hidden === true || shouldSuppressPassiveTrackingForLowPower();
+}
+
+function applyPetTintToJugglingFront(front = getJugglingFrontObject()) {
+  if (front) front.style.filter = _petTintSupported && !_petOutfit ? _petTintPayload.filter : "";
+}
+
+function alignJugglingFrontObject(media, front) {
+  if (!media.style.width) return false;
+  // The layers share a local origin and size. Copy the CSS values so that
+  // both inherit the same ancestor flips and transforms.
+  for (const property of ["left", "top", "bottom", "width", "height"]) {
+    const value = media.style[property];
+    if (front.style[property] !== value) front.style[property] = value;
+  }
+  return true;
+}
+
+function hideJugglingFrontObject(front) {
+  if (front.style.visibility !== "hidden") front.style.visibility = "hidden";
+  jugglingFront.visible = false;
+}
+
+function cancelJugglingFrontLoop() {
+  jugglingFront.token++;
+  if (jugglingFront.timer != null) clearTimeout(jugglingFront.timer);
+  if (jugglingFront.raf != null) cancelAnimationFrame(jugglingFront.raf);
+  jugglingFront.timer = null;
+  jugglingFront.raf = null;
+}
+
+function stopJugglingFrontLayer() {
+  if (!jugglingFront.media) return;
+  cancelJugglingFrontLoop();
+  jugglingFront.media = null;
+  jugglingFront.sourceDocument = null;
+  jugglingFront.targetLoaded = false;
+  jugglingFront.target = null;
+  jugglingFront.loadToken = null;
+  jugglingFront.transforms = [];
+  const layer = getJugglingFrontLayer();
+  const front = getJugglingFrontObject();
+  if (layer) layer.style.display = "none";
+  if (front) {
+    hideJugglingFrontObject(front);
+    front.onload = null;
+    front.onerror = null;
+    try { front.data = ""; } catch {}
+  }
+}
+
+function failJugglingFrontLayer() {
+  jugglingFront.failed = jugglingFront.media;
+  stopJugglingFrontLayer();
+}
+
+function bindJugglingFrontLayer(media, layer, front) {
+  stopJugglingFrontLayer();
+  jugglingFront.media = media;
+  jugglingFront.waitStartedAt = null;
+  // The loop may pause while the object loads. Its events stay current until
+  // the binding itself is retired.
+  const loadToken = ++jugglingFront.token;
+  jugglingFront.loadToken = loadToken;
+  hideJugglingFrontObject(front);
+  front.onload = () => {
+    if (jugglingFront.loadToken !== loadToken) return;
+    hideJugglingFrontObject(front);
+    jugglingFront.targetLoaded = true;
+    jugglingFront.target = null;
+    jugglingFront.transforms = [];
+  };
+  front.onerror = () => {
+    if (jugglingFront.loadToken !== loadToken) return;
+    failJugglingFrontLayer();
+  };
+  // Chromium needs a mounted object to create its document. Hide the object
+  // itself until all three positions have been copied.
+  layer.style.display = "block";
+  try { front.data = JUGGLING_FRONT_URL + "?_t=" + loadToken; } catch { failJugglingFrontLayer(); }
+}
+
+function getJugglingDocument(object) {
+  try { return object.contentDocument; } catch { return null; }
+}
+
+function getJugglingFrontPackets(front) {
+  if (!jugglingFront.targetLoaded) return null;
+  const doc = getJugglingDocument(front);
+  if (!doc) return null;
+  const target = jugglingFront.target;
+  if (target) return doc === target.document ? target.packets : null;
+  try {
+    // The current load handler can run before contentDocument stops returning
+    // the previous binding's SVG. Only cache the document for this URL.
+    if (doc.URL !== new URL(front.data, document.baseURI).href) return null;
+    const packets = doc.querySelectorAll(".packet");
+    if (packets.length !== 3) return null;
+    jugglingFront.target = { document: doc, packets };
+    return packets;
+  } catch {
+    return null;
+  }
+}
+
+function copyJugglingPackets(sourceDocument, targetPackets) {
+  try {
+    const packets = sourceDocument.querySelectorAll(".packet");
+    if (packets.length !== 3) return false;
+    const transforms = Array.from(packets, (packet) => {
+      const { transform } = window.getComputedStyle(packet);
+      return transform === "none" ? "" : transform;
+    });
+    transforms.forEach((transform, index) => {
+      if (jugglingFront.transforms[index] !== transform) {
+        targetPackets[index].setAttribute("transform", transform);
+      }
+    });
+    jugglingFront.transforms = transforms;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function jugglingFrontTick(front, token) {
+  if (jugglingFront.token !== token) return;
+  jugglingFront.raf = null;
+  if (shouldPauseJugglingFront()) {
+    cancelJugglingFrontLoop();
     return;
   }
-  cancelAccessoryFollow(slotName);
+  const media = getJugglingFrontMedia();
+  // A commit can retire the source before a scheduled callback gets to run.
+  if (!media || media !== jugglingFront.media) {
+    syncJugglingFrontLayer();
+    return;
+  }
+  const sourceDocument = getJugglingDocument(media);
+  if (sourceDocument && sourceDocument !== jugglingFront.sourceDocument) {
+    hideJugglingFrontObject(front);
+    // A missing document can be transient. Only a replacement starts a new wait.
+    if (jugglingFront.sourceDocument) jugglingFront.waitStartedAt = null;
+    jugglingFront.sourceDocument = sourceDocument;
+    jugglingFront.transforms = [];
+  }
+
+  const targetPackets = getJugglingFrontPackets(front);
+  const copied = sourceDocument && targetPackets && copyJugglingPackets(sourceDocument, targetPackets);
+  if (!copied) {
+    hideJugglingFrontObject(front);
+    // A committed object may expose its SVG document after the commit, just
+    // as it can for discrete sampling. Give both documents time to arrive.
+    const now = performance.now();
+    jugglingFront.waitStartedAt ??= now;
+    if (now - jugglingFront.waitStartedAt >= JUGGLING_FRONT_LOAD_TIMEOUT_MS) {
+      failJugglingFrontLayer();
+      return;
+    }
+  } else {
+    jugglingFront.waitStartedAt = null;
+    if (!jugglingFront.visible) {
+      front.style.visibility = "visible";
+      jugglingFront.visible = true;
+    }
+  }
+
+  const tick = () => jugglingFrontTick(front, token);
+  const delayMs = copied ? getSampledMediaDelayMs(media) : null;
+  if (delayMs != null) {
+    jugglingFront.timer = setTimeout(() => {
+      if (jugglingFront.token !== token) return;
+      jugglingFront.timer = null;
+      jugglingFront.raf = requestAnimationFrame(tick);
+    }, delayMs);
+  } else {
+    jugglingFront.raf = requestAnimationFrame(tick);
+  }
+}
+
+function syncJugglingFrontLayer() {
+  if (jugglingFront.failed !== clawdEl) jugglingFront.failed = null;
+  const layer = getJugglingFrontLayer();
+  const front = getJugglingFrontObject();
+  const media = getJugglingFrontMedia();
+  if (!layer || !front || !media) {
+    stopJugglingFrontLayer();
+    return;
+  }
+  if (jugglingFront.media !== media) bindJugglingFrontLayer(media, layer, front);
+  if (jugglingFront.media !== media) return;
+  applyPetTintToJugglingFront(front);
+  if (!alignJugglingFrontObject(media, front)) {
+    hideJugglingFrontObject(front);
+    cancelJugglingFrontLoop();
+    return;
+  }
+  if (shouldPauseJugglingFront()) {
+    if (jugglingFront.timer != null || jugglingFront.raf != null) cancelJugglingFrontLoop();
+    return;
+  }
+  if (jugglingFront.timer == null && jugglingFront.raf == null) {
+    const { token } = jugglingFront;
+    jugglingFront.raf = requestAnimationFrame(() => jugglingFrontTick(front, token));
+  }
+}
+
+function refreshAccessoryLayout(slotName = null) {
+  try {
+    if (slotName) refreshAccessorySlotLayout(slotName);
+    else for (const name of ACCESSORY_SLOT_NAMES) refreshAccessorySlotLayout(name);
+  } finally {
+    syncJugglingFrontLayer();
+  }
+}
+
+function refreshAccessorySlotLayout(slotName) {
+  const slot = getAccessorySlot(slotName);
+  if (slot) clearAccessoryFollow(slot);
   const context = getCurrentAccessoryContext(slotName);
   if (!context || context.descriptor.visibility === "hidden") {
-    hideAccessory(slotName);
+    setAccessoryLayerOrder(slotName, false);
+    hideAccessory(slotName, { syncFront: false });
     return;
   }
+  // behindPet is a head-slot contract (the mouth layer stays above the pet).
+  setAccessoryLayerOrder(slotName, slotName === "head" && context.descriptor.behindPet === true);
   if (!ensureAccessoryAsset(slotName)) {
     // A pending <object> must remain mounted for Chromium to load its nested
     // document. It is already visibility:hidden, so there is no pre-layout
     // flash. Failed/timed-out assets are settled and stay fully hidden.
-    if (context.slot.assetSettled) hideAccessory(slotName);
+    if (context.slot.assetSettled) {
+      hideAccessory(slotName, { syncFront: false });
+    } else {
+      // The follow driver was cleared above; keep a still-running clock driven
+      // while the replacement asset loads.
+      syncAccessorySmilDriver(context.slot);
+    }
     return;
   }
 
@@ -1145,17 +1751,18 @@ function refreshAccessoryLayout(slotName = null) {
   if (follow && context.media.tagName === "OBJECT") {
     const dynamicLayout = computeFollowAccessoryLayout(context);
     if (dynamicLayout) {
-      applyAccessoryLayout(context, dynamicLayout);
       startAccessoryFollow(context);
+      applyAccessoryLayout(context, dynamicLayout);
       return;
     }
     noteAccessoryDiagnostic(slotName, context.file, `follow-target-unavailable:${follow.id}`);
   }
   const staticLayout = computeStaticAccessoryLayout(context);
   if (!applyAccessoryLayout(context, staticLayout)) {
-    hideAccessory(slotName);
+    hideAccessory(slotName, { syncFront: false });
     noteAccessoryDiagnostic(slotName, context.file, "static-layout-unavailable");
   }
+  syncAccessorySmilDriver(context.slot);
 }
 
 function applyAccessorySlotPayload(slotName, payload) {
@@ -1182,14 +1789,14 @@ function setAccessorySlotsSnapshot(snapshot) {
   for (const slotName of ACCESSORY_SLOT_NAMES) {
     applyAccessorySlotPayload(slotName, snapshot.payloads[slotName]);
   }
-  refreshAccessoryMediaChannel();
+  refreshPetMediaChannel();
   return true;
 }
 
 if (window.electronAPI && typeof window.electronAPI.onPetAccessoryChange === "function") {
   window.electronAPI.onPetAccessoryChange((payload) => {
     applyAccessorySlotPayload("head", payload);
-    refreshAccessoryMediaChannel();
+    refreshPetMediaChannel();
   });
 }
 if (window.electronAPI && typeof window.electronAPI.onPetAccessorySlotsChange === "function") {
@@ -1200,8 +1807,10 @@ if (document && typeof document.addEventListener === "function") {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden === true) {
       for (const slotName of ACCESSORY_SLOT_NAMES) cancelAccessoryFollow(slotName);
+      cancelJugglingFrontLoop();
+    } else {
+      refreshAccessoryLayout();
     }
-    else refreshAccessoryLayout();
   });
 }
 
@@ -1313,6 +1922,29 @@ let miniLeftFlip = false;
 
 if (window.electronAPI && typeof window.electronAPI.onLowPowerIdleModeChange === "function") {
   window.electronAPI.onLowPowerIdleModeChange(setLowPowerIdleMode);
+}
+if (window.electronAPI && typeof window.electronAPI.onDeepSleepAnimationOnAcChange === "function") {
+  window.electronAPI.onDeepSleepAnimationOnAcChange(setDeepSleepAnimationOnAc);
+}
+if (window.electronAPI && typeof window.electronAPI.onPetHiddenChange === "function") {
+  window.electronAPI.onPetHiddenChange((hidden) => {
+    const next = !!hidden;
+    document.documentElement.classList.toggle("pet-hidden", next);
+    if (petHidden === next) return;
+    petHidden = next;
+    if (!next) scheduleFirstFrameRecovery();
+    if (next) {
+      for (const slotName of ACCESSORY_SLOT_NAMES) cancelAccessoryFollow(slotName);
+      cancelJugglingFrontLoop();
+    } else {
+      refreshAccessoryLayout();
+    }
+    syncAccessorySvgLowPowerPaused(lowPowerSvgPaused);
+    // Deep sleep only plays while the pet can be seen: hiding sends the pose
+    // down the pause path, showing it again resumes from the latest reading.
+    if (!next) recheckPowerSource();
+    applyDeepSleepPlaybackPolicy();
+  });
 }
 
 window.electronAPI.onDndChange((enabled) => {
@@ -1449,14 +2081,15 @@ function needsObjectChannel(state, file) {
     const descriptor = getAccessoryDescriptor(slotName, file, state);
     return !!(slot && slot.payload.id !== "none" && descriptor && descriptor.followTarget);
   });
-  return _forceSvgObjectChannel
+  return !!_petOutfit
+    || _forceSvgObjectChannel
     || _objectChannelFiles.has(file)
     || needsEyeTracking(state)
     || _trustedScriptedSvgFiles.has(file)
     || needsAccessoryFollow;
 }
 
-function refreshAccessoryMediaChannel() {
+function refreshPetMediaChannel() {
   if (pendingNext && pendingSvgFile) {
     const pendingState = getPendingSwapState(pendingNext, currentState);
     const wantsObject = needsObjectChannel(pendingState, pendingSvgFile);
@@ -1554,15 +2187,96 @@ function clearCloudlingPointerBridge(objectEl = clawdEl) {
  */
 function getAssetUrl(file) {
   if (!file) return "";
-  if (file.endsWith(".svg") || !_sourceAssetsPath) {
-    return `${_assetsPath}/${file}`;
-  }
-  return `${_sourceAssetsPath}/${file}`;
+  // Any letter case: an SVG must always come from the sanitized directory.
+  const directory = file.toLowerCase().endsWith(".svg") || !_sourceAssetsPath
+    ? _assetsPath
+    : _sourceAssetsPath;
+  // Encoded, so that no character in the name can change the directory.
+  return `${directory}/${encodeURIComponent(file)}`;
 }
 
 // --- IPC-triggered reactions (from hit window via main relay) ---
 window.electronAPI.onStartDragReaction((requestOrDirection, legacyDirection) => startDragReaction(requestOrDirection, legacyDirection));
 window.electronAPI.onEndDragReaction(() => endDragReaction());
+
+// Gravity: squash on landing, scaled by the impact
+// intensity (0..1) and back to normal in 200-360 ms, and the spin while
+// thrown. Only #pet-motion-stage's `scale` and `rotate`: roam's bob animates
+// its `translate`, and the mini-left mirror lives on #pet-facing-stage.
+let gravityLandAnimation = null;
+function playGravityLandSquash(intensity) {
+  if (!(intensity > 0)) return;
+  if (dndEnabled || !motionStage || typeof motionStage.animate !== "function") return;
+  if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  if (gravityLandAnimation) gravityLandAnimation.cancel();
+  // Pivot on the feet line so the pet squashes onto the floor, not toward its middle.
+  const feetFromBottom = _layout && _layout.baselineBottomRatio != null ? _layout.baselineBottomRatio : 0.05;
+  motionStage.style.transformOrigin = `50% ${(1 - feetFromBottom) * 100}%`;
+  const squash = (x, y, offset) => ({
+    scale: `${1 + (x - 1) * intensity} ${1 + (y - 1) * intensity}`,
+    ...(offset != null ? { offset } : {}),
+  });
+  const animation = motionStage.animate([
+    squash(1, 1),
+    squash(1.35, 0.45, 0.1),
+    squash(1.25, 0.6, 0.35),
+    squash(1.08, 0.88, 0.65),
+    squash(0.97, 1.04, 0.85),
+    squash(1, 1),
+  ], { duration: Math.round(200 + 160 * intensity) });
+  gravityLandAnimation = animation;
+  const done = () => {
+    if (gravityLandAnimation !== animation) return;
+    gravityLandAnimation = null;
+    // A new throw may already be spinning around its own pivot.
+    if (!motionStage.style.rotate) motionStage.style.transformOrigin = "";
+  };
+  animation.onfinish = done;
+  animation.oncancel = done;
+}
+if (typeof window.electronAPI.onGravityLanded === "function") {
+  window.electronAPI.onGravityLanded((intensity) => playGravityLandSquash(intensity));
+}
+// A new drag ends the squash right away (its cancel event only comes later),
+// so it can't keep scaling the drag pose or the next throw's spin.
+function endGravityLandSquash() {
+  const animation = gravityLandAnimation;
+  if (!animation) return;
+  gravityLandAnimation = null;
+  animation.cancel();
+  if (!motionStage.style.rotate) motionStage.style.transformOrigin = "";
+}
+if (typeof window.electronAPI.onGravitySquashEnd === "function") {
+  window.electronAPI.onGravitySquashEnd(() => endGravityLandSquash());
+}
+
+// The spin pivots on the center of the theme's body box (layout.contentBox),
+// placed like applyNormalizedLayoutStyle does; it fits the window at any angle.
+function gravityBodyCenterOrigin() {
+  const box = _layout && _layout.contentBox;
+  if (!box) return "50% 50%";
+  const unit = (_layout.visibleHeightRatio || 0.58) / box.height;
+  const centerX = _layout.centerX != null ? _layout.centerX : box.x + box.width / 2;
+  const baselineY = _layout.baselineY != null ? _layout.baselineY : box.y + box.height;
+  const x = (_layout.centerXRatio != null ? _layout.centerXRatio : 0.5) + (box.x + box.width / 2 - centerX) * unit;
+  const y = 1 - (_layout.baselineBottomRatio != null ? _layout.baselineBottomRatio : 0.05)
+    - (baselineY - (box.y + box.height / 2)) * unit;
+  return `${x * 100}% calc(${y * 100}% - ${_viewportOffsetY || 0}px)`;
+}
+function applyGravityRotation(degrees) {
+  if (!motionStage) return;
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!degrees || reduced || dndEnabled) {
+    motionStage.style.rotate = "";
+    if (!gravityLandAnimation) motionStage.style.transformOrigin = "";
+    return;
+  }
+  motionStage.style.transformOrigin = gravityBodyCenterOrigin();
+  motionStage.style.rotate = `${degrees}deg`;
+}
+if (typeof window.electronAPI.onGravityRotation === "function") {
+  window.electronAPI.onGravityRotation((degrees) => applyGravityRotation(degrees));
+}
 window.electronAPI.onPlayClickReaction((svg, duration, options) => playReaction(svg, duration, options));
 // Settings cancels its own reaction preview when it closes; without this the
 // pet would hold the reaction visual, and its paused cursor polling, until the
@@ -1576,6 +2290,7 @@ window.electronAPI.onCancelClickReaction(() => {
 });
 
 function playReaction(requestOrFile, durationMs, options) {
+  cancelReleaseCheck();
   // A reaction preview now runs as long as the clip, so the next one can start
   // while this timer is still pending. Clearing it first keeps the old timer
   // from firing mid-clip and ending the new reaction early.
@@ -1717,13 +2432,18 @@ function applyCodexPetVisualToObject(objectEl, file, options = {}) {
       if (warn) warnCodexPetVisualBridgeOnce("v1 marker missing");
       return false;
     }
-    const unchanged = root.getAttribute("data-clawd-codex-pet-visual") === visual;
+    const previousVisual = root.getAttribute("data-clawd-codex-pet-visual");
+    const unchanged = previousVisual === visual;
     if (!unchanged) root.setAttribute("data-clawd-codex-pet-visual", visual);
     if (visual === "drag-directional") {
       const direction = normalizeDragDirection(options.direction);
       if (direction && root.getAttribute("data-clawd-drag-direction") !== direction) {
         root.setAttribute("data-clawd-drag-direction", direction);
       }
+    } else if (previousVisual === "drag-directional") {
+      // Release can precede the next visual. Clearing left while the drag is
+      // still visible would briefly show the wrapper's default right row.
+      root.removeAttribute("data-clawd-drag-direction");
     }
     if (unchanged && options.restart === true) restartCodexPetVisualAnimation(root);
     return true;
@@ -1749,6 +2469,7 @@ function startDragReaction(requestOrDirection, legacyDirection) {
     ? visualRequest.file
     : ((normalizedDirection && _dragSvgs[normalizedDirection]) || _dragSvg);
   if (!dragSvg) return;
+  cancelReleaseCheck();
   currentDragDirection = normalizedDirection;
   if (isDragReacting && currentDragSvg === dragSvg) {
     if (usesDirectionalDragBridge(dragSvg) && currentDisplayedSvg === dragSvg) {
@@ -1786,15 +2507,72 @@ function startDragReaction(requestOrDirection, legacyDirection) {
   swapToFile(dragSvg, null, undefined, { visualRequest });
 }
 
+// The normal state reply owns the next pose. Only recover if the released
+// drag is still on screen after the reply was lost or its media failed.
+const RELEASE_CHECK_MS = 250;
+// One object load and its image fallback, with room to spare.
+const RELEASE_CHECK_WAITS = Math.ceil(3 * SWAP_LOAD_FALLBACK_MS / RELEASE_CHECK_MS);
+let releaseCheck = null;
+
+function cancelReleaseCheck() {
+  if (releaseCheck !== null) clearTimeout(releaseCheck);
+  releaseCheck = null;
+}
+
+function watchReleasedPose() {
+  const file = currentDisplayedSvg;
+  let retried = false;
+  // Never replace an in-flight request, even when the wait budget expires.
+  let waits = RELEASE_CHECK_WAITS;
+  function check() {
+    releaseCheck = null;
+    // Judged by what is drawn, not by element: an accessory change or a
+    // display-scale reload can re-render the same drag file as a new element.
+    if (isReacting || isDragReacting || file !== currentDisplayedSvg
+        || currentDisplayedState !== null) return;
+    if (pendingNext) {
+      if (waits-- > 0) releaseCheck = setTimeout(check, RELEASE_CHECK_MS);
+      return;
+    }
+    const target = retried ? _initialIdleSvg : (currentIdleSvg || _initialIdleSvg);
+    if (!target) return;
+    if (target !== _initialIdleSvg) {
+      retried = true;
+      // The second stage waits for its own load.
+      waits = RELEASE_CHECK_WAITS;
+      releaseCheck = setTimeout(check, RELEASE_CHECK_MS);
+    }
+    swapToFile(target, target === _initialIdleSvg ? "idle" : currentState);
+    // This swap carries no visual request. Ask main to request the file this
+    // swap is loading (it commits only once its media is verified), so main's
+    // projection and hit box leave the drag pose too.
+    window.electronAPI.requestReleasedPoseFallback(target);
+  }
+  releaseCheck = setTimeout(check, RELEASE_CHECK_MS);
+}
+
 function endDragReaction() {
   const wasDragReacting = isDragReacting;
+  const endedFile = currentDragSvg;
   isDragReacting = false;
   currentDragSvg = null;
   currentDragDirection = null;
   // A click reaction that started during the drag holds the same cursor-polling
   // pause and is still running; endReaction() releases it when that one ends.
   if (!wasDragReacting || isReacting) return;
-  window.electronAPI.resumeFromReaction();
+  if (pendingNext && pendingSvgFile === endedFile && pendingNext.__clawdPendingState === null) {
+    clearSwapVisibilityRescueTimer();
+    cancelPendingSwap("drag-ended");
+  }
+  // A direction change can still be loading when the gesture ends. The
+  // committed pose may therefore be the previous direction's file.
+  if (currentDisplayedState === null && currentDisplayedSvg
+      && [endedFile, _dragSvg, _dragSvgs.left, _dragSvgs.right].includes(currentDisplayedSvg)) {
+    watchReleasedPose();
+  }
+  // Mark it as a drag's resume: main may drop a previous drag's late one, but
+  // never a click reaction's.
+  window.electronAPI.resumeFromReaction(true);
 }
 
 // --- Generic swap function: handles both <object> and <img> channels ---
@@ -1807,6 +2585,38 @@ let activeSwapToken = 0;
 let swapVisibilityRescueTimer = null;
 let petVisualReadyNotified = false;
 currentIdleSvg = currentDisplayedSvg;
+
+// The initial <object> is connected and opaque but has no data. A cancelled
+// first load or a failed image fallback can leave it there indefinitely.
+// Only retry before the first commit and never compete with a newer swap.
+function isEmptyInitialSvg(object) {
+  try {
+    const root = object.contentDocument?.documentElement;
+    return root?.localName === "svg" && root.childElementCount === 0;
+  } catch {
+    // A load event may precede DOM access in Chromium.
+    return false;
+  }
+}
+
+let firstFrameTimer = null;
+let firstFrameAttempts = 0;
+function scheduleFirstFrameRecovery() {
+  if (currentDisplayedSvg || petHidden || pendingNext || firstFrameAttempts >= 3 || firstFrameTimer !== null) return;
+  const token = activeSwapToken;
+  const timer = setTimeout(() => {
+    if (firstFrameTimer !== timer) return;
+    firstFrameTimer = null;
+    if (currentDisplayedSvg || petHidden || pendingNext || token !== activeSwapToken
+        || isReacting || isDragReacting) return;
+    const attempt = firstFrameAttempts++;
+    const requested = currentIdleSvg || _initialIdleSvg;
+    const fallback = tc.idleFallbackSvg || _idleFollowSvg;
+    const file = attempt === 0 ? requested : attempt === 1 ? _idleFollowSvg : fallback;
+    if (file) swapToFile(file, file === requested && currentState ? currentState : "idle");
+  }, 350);
+  firstFrameTimer = timer;
+}
 
 function notifyPetVisualReadyOnce() {
   if (petVisualReadyNotified) return;
@@ -1899,6 +2709,11 @@ function computeDiscreteSamplingTiming({ durationMs, delayMs }, rate) {
   };
 }
 
+function isCssAnimation(animation, contentWindow) {
+  const CSSAnimationCtor = contentWindow && contentWindow.CSSAnimation;
+  return typeof CSSAnimationCtor === "function" && animation instanceof CSSAnimationCtor;
+}
+
 /**
  * A CSSAnimation that loops forever is the only thing worth sampling. One-shot
  * animations (sleep-collapse, transitions) finish long before the cap pays off,
@@ -1915,10 +2730,7 @@ function readSampleableAnimation(animation, contentWindow) {
   ) {
     return null;
   }
-  const CSSAnimationCtor = contentWindow && contentWindow.CSSAnimation;
-  if (typeof CSSAnimationCtor !== "function" || !(animation instanceof CSSAnimationCtor)) {
-    return null;
-  }
+  if (!isCssAnimation(animation, contentWindow)) return null;
   if (animation.playState !== "running") return null;
   if (animation.playbackRate !== 1) return null;
 
@@ -1944,6 +2756,26 @@ function readSampleableAnimation(animation, contentWindow) {
 }
 
 /**
+ * A one-shot CSS animation cannot join the shared grid: snapping its duration
+ * would move the moment it lands. It still moves the picture, so accessory
+ * following stays on every frame until it reports `finished`. Initially paused
+ * animations are excluded because they may be started later.
+ */
+function readOneShotAnimation(animation, contentWindow) {
+  if (!animation || !animation.effect) return null;
+  if (!isCssAnimation(animation, contentWindow)) return null;
+  if (animation.playState !== "running" && animation.playState !== "finished") return null;
+  let timing = null;
+  try {
+    timing = animation.effect.getComputedTiming();
+  } catch {
+    return null;
+  }
+  if (!timing || !Number.isFinite(timing.iterations)) return null;
+  return animation;
+}
+
+/**
  * Rewrite every sampleable animation onto one grid and one start time.
  * Pending animations have no startTime yet; their ready promise is awaited and
  * the identity check runs again before touching them, because the document may
@@ -1951,9 +2783,15 @@ function readSampleableAnimation(animation, contentWindow) {
  */
 function alignDiscreteSamplingAnimations(animations, contentWindow, rate, isStillCurrent) {
   const sampleable = [];
+  const oneShots = [];
   for (const animation of animations) {
     const entry = readSampleableAnimation(animation, contentWindow);
-    if (entry) sampleable.push(entry);
+    if (entry) {
+      sampleable.push(entry);
+      continue;
+    }
+    const oneShot = readOneShotAnimation(animation, contentWindow);
+    if (oneShot) oneShots.push(oneShot);
   }
   if (!sampleable.length) return;
 
@@ -2004,6 +2842,38 @@ function alignDiscreteSamplingAnimations(animations, contentWindow, rate, isStil
       ready.then(applyStartTime, () => {});
     }
   }
+  // A document whose remaining animations are all one-shot may still follow the
+  // grid once they finish. Anything else the sampler leaves alone can move
+  // between grid points at any time, so it keeps the document on every frame.
+  if (sampleable.length + oneShots.length !== animations.length) return null;
+  return { animation: sampleable[0].animation, oneShots };
+}
+
+/**
+ * Chromium only runs an SVG child's transform animation on the compositor when
+ * its effective zoom is exactly 1 (crbug.com/1186312), and the display scale
+ * counts towards that zoom. On any screen that isn't at 100% the animations
+ * fall back to the main thread, which then wakes on every display refresh no
+ * matter how few visual changes sampling leaves. A root zoom of
+ * 1 / devicePixelRatio cancels the scale, and the viewBox keeps the picture the
+ * same size. Without a viewBox the picture would shrink, so such a document
+ * stays on the main thread.
+ */
+function cancelDisplayScaleForCompositor(svgDoc) {
+  const scale = window.devicePixelRatio;
+  if (!(scale > 0) || scale === 1) return;
+  const root = svgDoc.documentElement;
+  if (!root || root.localName !== "svg" || !root.hasAttribute("viewBox")) return;
+  const zoom = 1 / scale;
+  root.style.zoom = String(zoom);
+  // Transforms that already painted keep the form the main thread uses, and
+  // would rotate about the SVG origin once composited. The document may have
+  // painted before its load event, so always rebuild its layout tree.
+  const display = root.style.display;
+  root.style.display = "none";
+  void root.getBoundingClientRect();
+  root.style.display = display;
+  displayScaleZoomByDocument.set(svgDoc, zoom);
 }
 
 /**
@@ -2015,7 +2885,8 @@ function alignDiscreteSamplingAnimations(animations, contentWindow, rate, isStil
  * Only files the theme opts into via
  * rendering.discreteSampling are touched, and only on the <object> channel (an
  * <img> playback exposes no contentDocument). SMIL animations are not CSS
- * animations and are deliberately out of scope.
+ * animations and are deliberately out of scope. Display scale is cancelled
+ * here too: sampling only saves main-thread work while animations composite.
  *
  * The contentDocument can still be transiently null at the commit point, so the
  * synchronous first attempt plus at most DISCRETE_SAMPLING_MAX_RETRIES retries
@@ -2066,6 +2937,8 @@ function applyDiscreteSampling(objectEl, file) {
 
     let animations = [];
     try {
+      // Before reading them: the rebuild replaces the document's animations.
+      cancelDisplayScaleForCompositor(contentDocument);
       animations = contentDocument.getAnimations();
     } catch {
       return;
@@ -2083,7 +2956,14 @@ function applyDiscreteSampling(objectEl, file) {
       }
     };
 
-    alignDiscreteSamplingAnimations(animations, contentWindow, rate, isSameDocument);
+    const sampled = alignDiscreteSamplingAnimations(animations, contentWindow, rate, isSameDocument);
+    if (sampled) {
+      discreteSamplingFollowByDocument.set(contentDocument, {
+        animation: sampled.animation,
+        oneShots: sampled.oneShots,
+        stepMs: 1000 / rate,
+      });
+    }
   };
 
   trySample(0);
@@ -2161,6 +3041,7 @@ function scheduleSwapVisibilityRescue(token, file, state) {
       return;
     }
 
+    if (!currentDisplayedSvg) return;
     if (forceVisiblePetElement(clawdEl)) return;
     forceImageChannelReload(file, state);
   }, getSwapVisibilityRescueDelay(file));
@@ -2261,6 +3142,10 @@ function swapToFile(file, state, useObjectChannel, options = {}) {
     return;
   }
 
+  if (firstFrameTimer !== null) {
+    clearTimeout(firstFrameTimer);
+    firstFrameTimer = null;
+  }
   const swapToken = ++activeSwapToken;
   cancelPendingSwap("superseded", { retainedRequest: visualRequest });
 
@@ -2308,9 +3193,16 @@ function swapToFile(file, state, useObjectChannel, options = {}) {
       } else {
         next.style.transition = "none";
       }
+      if (!currentDisplayedSvg && isEmptyInitialSvg(next)) {
+        // The image channel may also report load for the same empty SVG.
+        cancelPendingSwap("empty-initial-svg");
+        scheduleFirstFrameRecovery();
+        return;
+      }
       if (isDragReacting && currentDragSvg === file && usesDirectionalDragBridge(file)) {
         applyDirectionalDragToObject(next, currentDragDirection, { warn: true });
       }
+      if (_petOutfit) applyOutfitToObject(next, file, _petOutfit);
       next.style.opacity = "1";
 
       for (const child of [...mediaLayer.querySelectorAll("object.clawd-object, img.clawd-img")]) {
@@ -2476,6 +3368,7 @@ function swapToFile(file, state, useObjectChannel, options = {}) {
         verified: false,
       });
       if (typeof options.onError === "function") options.onError(reason);
+      scheduleFirstFrameRecovery();
     };
     next.addEventListener("error", () => failImageSwap("image-load-error"), { once: true });
     // Cache-bust query param: Chromium reuses the SVG document (and its CSS
@@ -2658,7 +3551,10 @@ let eyeAttachToken = 0;
 
 function applyEyeMove(dx, dy) {
   if (eyeTarget) {
-    eyeTarget.setAttribute("transform", `translate(${dx}, ${dy})`);
+    const [eyeX, eyeY] = _petOutfit
+      ? globalThis.petOutfit.eyeOffset(eyeTarget.ownerDocument, dx, dy)
+      : [dx, dy];
+    eyeTarget.setAttribute("transform", `translate(${eyeX}, ${eyeY})`);
   }
   if (bodyTarget || shadowTarget) {
     const bdx = Math.round(dx * _bodyScale * 2) / 2;
@@ -2670,6 +3566,15 @@ function applyEyeMove(dx, dy) {
       const shiftX = Math.round(bdx * _shadowShift * 2) / 2;
       shadowTarget.setAttribute("transform", `translate(${shiftX}, 0) scale(${scaleX}, 1)`);
     }
+  }
+  if (!eyeTarget && !bodyTarget && !shadowTarget && canIgnoreUntargetedEyeMove()) return;
+  for (const slotName of ACCESSORY_SLOT_NAMES) {
+    const slot = getAccessorySlot(slotName);
+    if (slot.followTimer == null) continue;
+    clearTimeout(slot.followTimer);
+    slot.followTimer = null;
+    const key = slot.followKey;
+    slot.raf = requestAnimationFrame(() => accessoryFollowTick(slotName, key));
   }
 }
 
@@ -2989,6 +3894,10 @@ function recoverFromSystemWake(payload) {
   const lowPowerWasPaused = lowPowerSvgPaused || hasLowPowerPauseStyle(rootBefore);
   const eyeTargetWasCurrentDocument = isEyeTrackingReady();
 
+  // The power source may have changed while the system slept. Read the cached
+  // value without waiting so the policy below starts from it; a stale cache is
+  // corrected by the chargingchange event that follows.
+  recheckPowerSource();
   // Do this even when the local mirror says false: the injected pause style or
   // the embedded SVG timeline can outlive that boolean across a system sleep.
   resumeCurrentSvgForLowPower();
@@ -3083,6 +3992,9 @@ function recoverFromSystemWake(payload) {
     attachEyeTracking(clawdEl);
   }
 
+  // This idempotent sync also covers wakes when the page was already unpaused
+  // and the low-power resume path does not refresh layout.
+  syncJugglingFrontLayer();
   const status = {
     id,
     result: rootBefore ? "resumed" : "no-svg",
@@ -3094,6 +4006,57 @@ function recoverFromSystemWake(payload) {
     eyeTargetRebound: needsEyes && !eyeTargetWasCurrentDocument && isEyeTrackingReady(),
   };
   finishSystemWake(status);
+}
+
+function scheduleDisplayScaleReload() {
+  if (displayScaleReloadTimer) clearTimeout(displayScaleReloadTimer);
+  displayScaleReloadTimer = setTimeout(reloadSvgDocumentForDisplayScale, DISPLAY_SCALE_RELOAD_DEBOUNCE_MS);
+}
+
+function reloadSvgDocumentForDisplayScale() {
+  displayScaleReloadTimer = null;
+  // A swap in flight reads the scale when it commits. Look again afterwards, in
+  // case it gets cancelled and leaves this document on screen.
+  if (pendingNext || pendingSystemWakeId) {
+    scheduleDisplayScaleReload();
+    return;
+  }
+  const file = currentDisplayedSvg;
+  if (!_discreteSampling.has(file) || !clawdEl || clawdEl.tagName !== "OBJECT" || !clawdEl.isConnected) return;
+  const scale = window.devicePixelRatio;
+  try {
+    const svgDoc = clawdEl.contentDocument;
+    if (!svgDoc || displayScaleZoomByDocument.get(svgDoc) === (scale === 1 ? undefined : 1 / scale)) return;
+  } catch {
+    return;
+  }
+  // As after a system wake: a paused flag must not outlive the document it paused.
+  resumeCurrentSvgForLowPower();
+  scheduleLowPowerIdlePause();
+  detachEyeTracking();
+  swapToFile(file, currentDisplayedState, true, {
+    allowImageFallback: false,
+    forceDocumentReload: true,
+    onError: (reason) => {
+      // Whatever replaced this reload brings its own eye tracking, but it may
+      // have kept this document (a state returning to the displayed file).
+      if (reason === "superseded") {
+        scheduleDisplayScaleReload();
+        return;
+      }
+      if (clawdEl && clawdEl.tagName === "OBJECT" && clawdEl.isConnected
+        && tracksEyesForFile(currentDisplayedState, currentDisplayedSvg)) attachEyeTracking(clawdEl);
+    },
+  });
+}
+
+function watchDisplayScale() {
+  if (typeof window.matchMedia !== "function") return;
+  // The query only describes the scale it was built for, so rebuild it each time.
+  window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener("change", () => {
+    scheduleDisplayScaleReload();
+    watchDisplayScale();
+  }, { once: true });
 }
 
 window.electronAPI.onEyeMove((dx, dy) => {
@@ -3130,6 +4093,7 @@ window.electronAPI.onEyeMove((dx, dy) => {
 if (window.electronAPI && typeof window.electronAPI.onSystemWake === "function") {
   window.electronAPI.onSystemWake(recoverFromSystemWake);
 }
+watchDisplayScale();
 
 if (window.electronAPI && typeof window.electronAPI.onCloudlingPointer === "function") {
   window.electronAPI.onCloudlingPointer((payload) => {

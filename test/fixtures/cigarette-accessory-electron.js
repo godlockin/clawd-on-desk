@@ -60,13 +60,32 @@ async function assertProductionStack(win) {
     "cigarette SVG root did not fill object height within one device pixel");
 
   await win.webContents.executeJavaScript(`document.getElementById("cigarette").style.visibility = "hidden"`);
-  const baseline = await win.webContents.capturePage({ x: 60, y: 45, width: 1, height: 1 });
+  const baseline = await capturePaintedPixel(win);
   await win.webContents.executeJavaScript(`document.getElementById("cigarette").style.visibility = "visible"`);
-  const stacked = await win.webContents.capturePage({ x: 60, y: 45, width: 1, height: 1 });
+  const stacked = await capturePaintedPixel(win);
   assert(
     baseline.toDataURL() === stacked.toDataURL(),
     "transparent mouth object canvas obscured the real pet layer beneath it"
   );
+}
+
+async function capturePaintedPixel(win) {
+  // Allow a rendering cycle for visibility changes before invalidating.
+  await win.webContents.executeJavaScript(`new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  })`);
+  // invalidate() may re-emit a cached frame. Wait for an offscreen paint surface
+  // before capturing the pixel; the visual assertion is never retried.
+  await new Promise((resolve, reject) => {
+    const painted = () => { clearTimeout(timer); resolve(); };
+    const timer = setTimeout(() => {
+      win.webContents.removeListener("paint", painted);
+      reject(new Error("cigarette compositor frame timed out"));
+    }, 5000);
+    win.webContents.once("paint", painted);
+    win.webContents.invalidate();
+  });
+  return win.webContents.capturePage({ x: 60, y: 45, width: 1, height: 1 }, { stayHidden: true, stayAwake: true });
 }
 
 async function inspect(win, seconds) {
@@ -93,6 +112,27 @@ async function inspect(win, seconds) {
       smokeTransform: [smokeMatrix.a, smokeMatrix.b, smokeMatrix.c, smokeMatrix.d, smokeMatrix.e, smokeMatrix.f],
     };
   })()`);
+}
+
+async function assertFollowClock(win, phase) {
+  const clock = await win.webContents.executeJavaScript(`(async () => {
+    const slot = _accessorySlots.mouth;
+    const root = slot.element.contentDocument.documentElement;
+    // The fallback timer also advances a paused timeline, even with a missing anchor.
+    const following = () => !!slot.followKey && typeof slot.smilTick === "function" && slot.smilTimer == null;
+    const shared = following();
+    const paused = root.animationsPaused();
+    const start = root.getCurrentTime();
+    await new Promise(resolve => setTimeout(resolve, 500));
+    return {
+      shared: shared && following(),
+      paused: paused && root.animationsPaused(),
+      elapsed: root.getCurrentTime() - start,
+    };
+  })()`);
+  assert(clock.shared, `${phase}: expected cigarette smoke driven by follow frames`);
+  assert(clock.paused, `${phase}: cigarette SMIL timeline was not held paused`);
+  assert(clock.elapsed >= 0.2 && clock.elapsed <= 1.5, `${phase}: cigarette clock advanced by ${clock.elapsed} seconds`);
 }
 
 async function assertProductionRendererBootsMouthObject() {
@@ -140,6 +180,9 @@ async function assertProductionRendererBootsMouthObject() {
   });
   try {
     await win.loadFile(PRODUCTION_HTML);
+    // Follow frames drive the smoke, and a window that was never shown gets
+    // none on Linux. The real pet window is always shown.
+    win.showInactive();
     const result = await win.webContents.executeJavaScript(`new Promise((resolve, reject) => {
       const deadline = Date.now() + 5000;
       const check = () => {
@@ -181,6 +224,28 @@ async function assertProductionRendererBootsMouthObject() {
     assert(result.assetFile === "cigarette.svg", "production renderer selected the wrong mouth asset");
     assert(result.width > 0 && result.height > 0, "production renderer gave the cigarette an empty layout");
     assert(result.rootWidth === "100%" && result.rootHeight === "100%", "production cigarette root did not fill its object");
+    await assertFollowClock(win, "startup");
+
+    // Exercise lifecycle transitions once. Startup and geometry run at every scale.
+    if (Number(process.env.CLAWD_ELECTRON_AUDIT_SCALE) === 1) {
+      const stopped = `(() => {
+        const slot = _accessorySlots.mouth;
+        return !slot.followKey && slot.smilTick == null && slot.smilTimer == null
+          && slot.element.contentDocument.documentElement.animationsPaused();
+      })()`;
+      // The startup image alone doesn't set the logical state used by low power.
+      win.webContents.send("state-change", "idle", result.file);
+      win.webContents.send("pet-hidden-change", true);
+      assert(await win.webContents.executeJavaScript(stopped), "hidden pet kept its smoke clock");
+      win.webContents.send("pet-hidden-change", false);
+      await assertFollowClock(win, "after showing the pet");
+
+      // Skip the idle grace period while exercising the renderer's real pause and resume.
+      await win.webContents.executeJavaScript("setLowPowerIdleMode(true); pauseCurrentSvgForLowPower()");
+      assert(await win.webContents.executeJavaScript(stopped), "low power kept the smoke clock");
+      await win.webContents.executeJavaScript("setLowPowerIdleMode(false)");
+      await assertFollowClock(win, "after leaving low power");
+    }
   } finally {
     if (!win.isDestroyed()) win.destroy();
   }
@@ -192,7 +257,7 @@ async function main() {
     show: false,
     width: 160,
     height: 160,
-    webPreferences: { backgroundThrottling: false },
+    webPreferences: { backgroundThrottling: false, offscreen: true },
   });
   try {
     await win.loadFile(HTML);

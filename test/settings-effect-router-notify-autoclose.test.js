@@ -32,6 +32,8 @@ describe("settings effect router notification auto-close sync", () => {
     const router = createSettingsEffectRouter({
       settingsController: controller,
       clearCodexNotifyBubbles: (...args) => calls.push(["clearCodex", ...args]),
+      clearCodexRemoteFallbackNotices: (...args) => calls.push(["clearCodexRemote", ...args]),
+      clearDshUserInputBubbles: (...args) => calls.push(["clearDsh", ...args]),
       clearKimiNotifyBubbles: (...args) => calls.push(["clearKimi", ...args]),
       refreshPassiveNotifyAutoClose: () => calls.push(["refreshPassive"]),
       updateMirrors: () => {},
@@ -41,7 +43,9 @@ describe("settings effect router notification auto-close sync", () => {
     emit({ notificationBubbleAutoCloseSeconds: 0 });
     assert.deepStrictEqual(calls, [
       ["clearCodex", undefined, "settings-policy-disabled"],
+      ["clearDsh", undefined, "settings-policy-disabled"],
       ["clearKimi", undefined, "settings-policy-disabled"],
+      ["clearCodexRemote", "settings-policy-disabled"],
     ]);
 
     calls.length = 0;
@@ -52,7 +56,15 @@ describe("settings effect router notification auto-close sync", () => {
     emit({ hideBubbles: true, notificationBubbleAutoCloseSeconds: 10 });
     assert.deepStrictEqual(calls, [
       ["clearCodex", undefined, "settings-policy-disabled"],
+      ["clearDsh", undefined, "settings-policy-disabled"],
       ["clearKimi", undefined, "settings-policy-disabled"],
+      ["clearCodexRemote", "settings-policy-disabled"],
+    ]);
+
+    calls.length = 0;
+    emit({ permissionBubblesEnabled: false });
+    assert.deepStrictEqual(calls, [
+      ["clearCodexRemote", "settings-policy-disabled"],
     ]);
   });
 
