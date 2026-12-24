@@ -4,6 +4,7 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 const DASHBOARD_PAGE_URL = pathToFileURL(path.join(__dirname, "dashboard.html")).toString();
+const STATUS_BADGE_PAGE_URL = pathToFileURL(path.join(__dirname, "session-status-badge.html")).toString();
 
 function requiredDependency(value, name) {
   if (!value) throw new Error(`registerSessionIpc requires ${name}`);
@@ -20,6 +21,14 @@ function registerSessionIpc(options = {}) {
   const showDashboard = requiredDependency(options.showDashboard, "showDashboard");
   const setSessionHudPinned = requiredDependency(options.setSessionHudPinned, "setSessionHudPinned");
   const ackSessionCompletion = requiredDependency(options.ackSessionCompletion, "ackSessionCompletion");
+  const getSessionStatusBadgeWebContents = requiredDependency(
+    options.getSessionStatusBadgeWebContents,
+    "getSessionStatusBadgeWebContents"
+  );
+  const reportStatusBadgeWidth = requiredDependency(
+    options.reportStatusBadgeWidth,
+    "reportStatusBadgeWidth"
+  );
   const openSessionFolder = requiredDependency(options.openSessionFolder, "openSessionFolder");
   const setSessionAutomationOverride = requiredDependency(
     options.setSessionAutomationOverride,
@@ -74,6 +83,17 @@ function registerSessionIpc(options = {}) {
       : { status: "error", reason: "untrusted-dashboard-sender" };
   }
 
+  function isTrustedStatusBadgeEvent(event) {
+    const contents = getSessionStatusBadgeWebContents();
+    if (!contents) return false;
+    if (typeof contents.isDestroyed === "function" && contents.isDestroyed()) return false;
+    const frame = event && event.senderFrame;
+    return event?.sender === contents
+      && !!frame
+      && frame === contents.mainFrame
+      && frame.url === STATUS_BADGE_PAGE_URL;
+  }
+
   handle("dashboard:get-snapshot", () => getSessionSnapshot());
   handle("dashboard:get-i18n", () => getI18n());
   // Dashboard gets a narrow, secret-free manual refresh capability. The API
@@ -91,6 +111,16 @@ function registerSessionIpc(options = {}) {
     focusSession(sessionId, { requestSource: "dashboard" })
   );
   handle("dashboard:hide-session", (_event, sessionId) => hideSession(sessionId));
+  if (typeof options.openSessionInTerminal === "function") {
+    handle("dashboard:open-session-terminal", (event, sessionId, ...extra) => {
+      const rejected = rejectUntrustedDashboardEvent(event);
+      if (rejected) return rejected;
+      if (extra.length || typeof sessionId !== "string" || !sessionId || sessionId.length > 512) {
+        return { status: "invalid" };
+      }
+      return options.openSessionInTerminal(sessionId);
+    });
+  }
   handle("dashboard:open-session-folder", (_event, sessionId) => {
     if (typeof sessionId !== "string" || !sessionId) {
       return { status: "error", message: "dashboard:open-session-folder requires a sessionId string" };
@@ -213,6 +243,21 @@ function registerSessionIpc(options = {}) {
   );
   on("session-hud:open-dashboard", () => showDashboard({ source: "hud" }));
   on("session-hud:set-pinned", (_event, value) => setSessionHudPinned(!!value));
+  handle("session-status-badge:open-dashboard", (event) => {
+    if (!isTrustedStatusBadgeEvent(event)) {
+      return { status: "error", reason: "untrusted-status-badge-sender" };
+    }
+    showDashboard({ source: "status-badge" });
+    return { status: "ok" };
+  });
+  handle("session-status-badge:report-width", (event, width) => {
+    if (!isTrustedStatusBadgeEvent(event)) {
+      return { status: "error", reason: "untrusted-status-badge-sender" };
+    }
+    return reportStatusBadgeWidth(width)
+      ? { status: "ok" }
+      : { status: "error", reason: "invalid-status-badge-width" };
+  });
 
   on("settings:open-dashboard", () => showDashboard({ source: "settings" }));
   on("show-dashboard", () => showDashboard());

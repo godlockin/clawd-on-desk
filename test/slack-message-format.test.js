@@ -23,6 +23,19 @@ test("buildCompletionMessage renders a done card with fallback text", () => {
   assert.ok(!section.includes("#abc123"));
 });
 
+test("completion cards identify an additional Codex profile", () => {
+  const msg = fmt.buildCompletionMessage({
+    id: "company-session",
+    displayTitle: "Build",
+    badge: "done",
+    agentId: "codex",
+    codexProfileId: "company",
+    codexProfileLabel: "Company",
+  }, { lang: "en" });
+  assert.ok(msg.text.includes("Company · Build"));
+  assert.ok(msg.blocks[0].text.text.includes("Company · Build"));
+});
+
 test("interrupted sessions use the warning icon", () => {
   const msg = fmt.buildCompletionMessage({ id: "s1", badge: "interrupted", displayTitle: "T" }, { lang: "en" });
   assert.ok(msg.text.startsWith("⚠️"));
@@ -192,6 +205,36 @@ test("completion does not expose qoder or qwenwork raw prefixes as Slack tags", 
     assert.ok(!all.includes(rawId), rawId);
     assert.ok(!all.includes(rawId.slice(0, 6)), rawId);
   }
+});
+
+const CUSTOM_AGENT_ID = "custom-remote-bot-0123456789ab";
+
+function customSnapshotEntry(t, overrides = {}) {
+  const snapshot = buildSessionSnapshot(new Map([[`${CUSTOM_AGENT_ID}:build42`, {
+    state: "idle",
+    updatedAt: 1,
+    recentEvents: [],
+    cwd: "",
+    agentId: CUSTOM_AGENT_ID,
+    ...overrides,
+  }]]));
+  assert.equal(snapshot.sessions[0].displayTitle, overrides.sessionTitle || "build4..");
+  return { ...snapshot.sessions[0], badge: "done" };
+}
+
+test("completion names an untitled custom session with the locale session label", t => {
+  const entry = customSnapshotEntry(t);
+  const en = fmt.buildCompletionMessage(entry, { lang: "en" });
+  assert.match(en.blocks[0].text.text, /session/);
+  assert.ok(!JSON.stringify(en).includes("build4.."), "id-derived title is not a name");
+  const zh = fmt.buildCompletionMessage(entry, { lang: "zh" });
+  assert.ok(!JSON.stringify(zh).includes("build4.."));
+});
+
+test("completion keeps a real custom session title", t => {
+  const entry = customSnapshotEntry(t, { sessionTitle: "build42" });
+  const msg = fmt.buildCompletionMessage(entry, { lang: "en" });
+  assert.ok(msg.blocks[0].text.text.includes("build42"));
 });
 
 test("completion drops malformed snapshot display tags instead of publishing them", () => {

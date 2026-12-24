@@ -4,6 +4,8 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const net = require("node:net");
+const fs = require("node:fs");
+const vm = require("node:vm");
 const { postPermissionToPort, postStateToPort } = require("../hooks/server-config");
 const { runCodexHook } = require("../hooks/codex-hook");
 const { requestQwenPermission } = require("../hooks/qwen-code-hook");
@@ -11,11 +13,95 @@ const { requestZcodePermission } = require("../hooks/zcode-hook");
 const { parseClawdPermissionResponse } = require("../hooks/copilot-hook");
 const { createPermissionIngressHarness, postPermission, waitUntil, dummyPermission } = require("./helpers/permission-ingress-harness");
 
+
+test("CodeBuddy SessionEnd closes outstanding tool approvals without a decision, scoped by profile and agent", async (t) => {
+  const h = await createPermissionIngressHarness({ ctxOverrides: {
+    STATE_SVGS: { idle: "idle.svg", working: "working.svg", sleeping: "sleeping.svg" },
+  } });
+  t.after(() => h.close());
+  const nonce = "b".repeat(32);
+  const ingress = h.api.openRemoteSshIngress({
+    remoteProfile: { profileId: "codebuddy-end-remote", displayHost: "CVM" },
+    getAcceptedNonces: () => [nonce],
+  });
+  const remotePort = await ingress.start();
+  t.after(() => ingress.close());
+  const payload = {
+    session_id: "shared-end-id", hook_event_name: "PermissionRequest", client: "CLI",
+    tool_name: "Bash", tool_input: { command: "printf test-only" },
+  };
+  const headers = { "X-Clawd-Agent-Id": "codebuddy" };
+  const remotePath = "/permission/" + nonce;
+  const first = postPermission(remotePort, { ...payload, tool_use_id: "first" }, headers, remotePath);
+  const second = postPermission(remotePort, { ...payload, tool_use_id: "second" }, headers, remotePath);
+  const otherProfile = postPermission(h.port, payload, headers);
+  const otherAgent = postPermission(remotePort, { ...payload, agent_id: "claude-code" }, {}, remotePath);
+  await waitUntil(() => h.shown.length === 4, "four isolated approvals did not arrive");
+  assert.equal(first.settled, false);
+  assert.equal(second.settled, false);
+  const surviving = h.permission.pendingPermissions.filter(entry => entry.agentId !== "codebuddy" || entry.profileId === "local");
+  const ended = await postPermission(remotePort, {
+    agent_id: "codebuddy", session_id: payload.session_id, event: "SessionEnd", state: "sleeping",
+  }, { "x-clawd-routing-nonce": nonce }, "/state").response;
+  assert.equal(ended.status, 200);
+  await waitUntil(() => first.settled && second.settled, "SessionEnd left ordinary tool approval HTTP requests open", 1000);
+  assert.equal((await first.response).error, "ECONNRESET");
+  assert.equal((await second.response).error, "ECONNRESET");
+  assert.equal(otherProfile.settled, false);
+  assert.equal(otherAgent.settled, false);
+  assert.deepEqual(h.permission.pendingPermissions, surviving);
+  // Late clicks cannot resolve an entry whose SessionEnd already removed it.
+  for (const entry of h.shown.filter(entry => !surviving.includes(entry))) {
+    h.permission.resolvePermissionEntry(entry, "allow");
+  }
+  assert.deepEqual(h.permission.pendingPermissions, surviving);
+});
+
 async function setup(t) {
   const harness = await createPermissionIngressHarness();
   t.after(() => harness.close());
   return harness;
 }
+
+test("SSH ingress does not expose the desktop focus stream", async (t) => {
+  const h = await setup(t);
+  const nonce = "a".repeat(32);
+  const ingress = h.api.openRemoteSshIngress({
+    remoteProfile: { profileId: "fixture-remote", displayHost: "fixture-host" },
+    getAcceptedNonces: () => [nonce],
+  });
+  const port = await ingress.start();
+  t.after(() => ingress.close());
+  const result = await postPermission(port, "", {
+    Origin: "dsh-app://app", "x-clawd-routing-nonce": nonce,
+  }, "/dsh/focus-stream", "GET").response;
+  assert.equal(result.status, 404);
+  assert.equal(result.headers["access-control-allow-origin"], undefined);
+});
+
+test("the server dispatcher keeps focus streams local even with a remote profile", () => {
+  // Ingress also filters paths; exercise the inner dispatcher so its own
+  // remote-profile guard cannot disappear behind that earlier protection.
+  const code = fs.readFileSync(require.resolve("../src/server"), "utf8");
+  const begin = code.indexOf("function routeHttpRequest(");
+  const end = code.indexOf("function openRemoteSshIngress(", begin);
+  assert.ok(begin >= 0 && end > begin);
+  let subscriptions = 0;
+  const context = {
+    ROUTING_NONCE_HEADER: "x-clawd-routing-nonce",
+    handleDshFocusStream(_req, res) { subscriptions += 1; res.writeHead(200); res.end(); },
+  };
+  vm.createContext(context);
+  vm.runInContext(code.slice(begin, end), context);
+  const req = { method: "GET", url: "/dsh/focus-stream", headers: {} };
+  const res = { writeHead(status) { this.status = status; }, end() {} };
+  context.routeHttpRequest(req, res, { profileId: "remote" });
+  assert.equal(res.status, 404);
+  assert.equal(subscriptions, 0);
+  context.routeHttpRequest(req, res);
+  assert.equal(res.status, 200);
+  assert.equal(subscriptions, 1);
+});
 
 test("local permission rejects browser requests before parsing or recording", async (t) => {
   const h = await setup(t);
@@ -32,7 +118,7 @@ test("local permission rejects browser requests before parsing or recording", as
 
 test("local state and permission share the native hook transport guard", async (t) => {
   const h = await setup(t);
-  for (const path of ["/state", "/permission"]) {
+  for (const path of ["/state", "/permission", "/permission/clawd-on-desk"]) {
     for (const [headers, status] of [
       [{ Origin: "https://untrusted.example" }, 403],
       [{ Host: "rebound.example" }, 403],
