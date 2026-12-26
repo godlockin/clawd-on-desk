@@ -2,6 +2,7 @@
 
 const assert = require("node:assert");
 const test = require("node:test");
+const { i18n, SUPPORTED_LANGS } = require("../src/i18n");
 
 const {
   canOfferLocalFolder,
@@ -24,6 +25,43 @@ test("focusUnavailableReasonKey distinguishes webui, remote, and missing termina
   assert.strictEqual(
     focusUnavailableReasonKey({ host: null, platform: null }),
     "sessionFocusUnavailableMissingTerminalInfo"
+  );
+});
+
+test("remote CodeBuddy IDE jumps explain local app availability in every language", () => {
+  const remote = { sourceType: "ssh", host: "server", agentId: "codebuddy", codebuddyClient: "CodeBuddyIDE" };
+  for (const [entry, reason, expected] of [
+    [remote, "codebuddy-ambiguous", "sessionFocusCodeBuddyAmbiguous"],
+    [remote, "codebuddy-not-found", "sessionFocusCodeBuddyNotFound"],
+    [remote, "unconfirmed", "sessionFocusCheckingWindow"],
+    [remote, "query-failed", "sessionFocusWindowCheckFailed"],
+  ]) {
+    const key = focusUnavailableReasonKey({ ...entry, focusUnavailableReason: "local-frontend-" + reason });
+    assert.strictEqual(key, expected);
+    for (const lang of SUPPORTED_LANGS) assert.ok(i18n[lang][key]?.trim(), lang + "." + key);
+  }
+  assert.strictEqual(focusUnavailableReasonKey({ ...remote, focusUnavailableReason: "unknown" }), "sessionFocusUnavailableRemote");
+});
+
+test("additional Codex profiles explain why focus is unavailable", () => {
+  assert.strictEqual(
+    focusUnavailableReasonKey({ agentId: "codex", codexProfileId: "company", platform: null }),
+    "sessionFocusUnavailableCodexProfile"
+  );
+  assert.strictEqual(
+    focusUnavailableReasonKey({ agentId: "codex", codexProfileId: "default", platform: null }),
+    "sessionFocusUnavailableMissingTerminalInfo"
+  );
+  assert.strictEqual(
+    focusUnavailableReasonKey({ agentId: "codex", codexProfileId: "company", platform: "webui" }),
+    "sessionFocusUnavailableWebui"
+  );
+});
+
+test("focusUnavailableReasonKey explains a Wayland desktop that cannot raise windows", () => {
+  assert.strictEqual(
+    focusUnavailableReasonKey({ sourceType: "local", host: null, focusUnavailableReason: "linux-wayland-window-raise" }),
+    "sessionFocusUnavailableLinuxWayland"
   );
 });
 

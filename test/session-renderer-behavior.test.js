@@ -6,6 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const test = require("node:test");
 const { i18n, SUPPORTED_LANGS } = require("../src/i18n");
+const { computeHudLayout } = require("../src/session-hud").__test;
 
 class FakeClassList {
   constructor(element) { this.element = element; }
@@ -144,6 +145,9 @@ function translations() {
     sessionFocusUnavailableRemote: "Remote sessions cannot focus a terminal on this computer.",
     sessionFocusUnavailableWebui: "WebUI sessions do not have a local terminal window.",
     sessionFocusUnavailableMissingTerminalInfo: "This session did not provide terminal window information.",
+    sessionFocusUnavailableCodexProfile: "Switch to this profile in Codex before opening the session.",
+    sessionFocusCodeBuddyAmbiguous: i18n.en.sessionFocusCodeBuddyAmbiguous,
+    sessionFocusCheckingWindow: i18n.en.sessionFocusCheckingWindow,
     sessionOpenFolderFailed: "Could not open folder: {reason}",
     sessionOpenFolderUnavailable: "This folder is no longer available.",
     sessionJustNow: "now",
@@ -151,6 +155,13 @@ function translations() {
     sessionMinAgo: "{n}m",
     sessionHrAgo: "{n}h",
     sessionBadgeIdle: "Idle",
+    sessionBadgeDone: "Done",
+    sessionBadgeInterrupted: "Interrupted",
+    sessionNotification: "Waiting",
+    sessionJuggling: "Multitasking",
+    sessionThinking: "Thinking",
+    sessionWorking: "Working",
+    sessionExecuting: "Executing",
     sessionLocal: "Local",
     sessionAutomationLabel: "Session automation",
     sessionAutomationFollowGlobal: "Follow global",
@@ -170,6 +181,7 @@ function translations() {
     dashboardKimiQuotaEmpty: "No quota data yet. Click refresh to fetch it.",
     dashboardKimiQuotaRefreshShort: "Refresh",
     dashboardModel: "Model",
+    dashboardContextUsage: "Context usage",
   };
 }
 
@@ -297,13 +309,16 @@ async function loadHud(sessions, openResult = { status: "ok" }) {
     clearTimeout: () => { feedbackTimeout = null; },
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "src", "session-focus-unavailable.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "src", "session-hud-tagged-fallback.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "src", "session-hud-expanded.js"), "utf8"), context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "src", "session-hud-renderer.js"), "utf8"), context);
   await flush();
   snapshotListener({ sessions, orderedIds: sessions.map((entry) => entry.id) });
   return {
     root: document.elements.get("hud"),
     openCalls,
-    pushSnapshot: (nextSessions = sessions) => snapshotListener({
+    pushSnapshot: (nextSessions = sessions, flags = {}) => snapshotListener({
+      ...flags,
       sessions: nextSessions,
       orderedIds: nextSessions.map((entry) => entry.id),
     }),
@@ -336,6 +351,37 @@ test("Dashboard renders local/remote/webui reasons and only local folder action"
   assert.deepStrictEqual(jumpButtons(cards[1]), []);
   assert.deepStrictEqual(jumpButtons(cards[2]).map((button) => button.disabled), [true]);
   assert.strictEqual(byClass(root, "open-folder-button").length, 1);
+});
+
+test("Dashboard and HUD reflect local IDE discovery while a remote session stays open", async () => {
+  const checking = session("remote-ide", { sourceType: "ssh", host: "host", agentId: "codebuddy",
+    codebuddyClient: "CodeBuddyIDE", focusUnavailableReason: "local-frontend-unconfirmed" });
+  const dashboard = await loadDashboard([checking]);
+  const hud = await loadHud([checking]);
+  await byClass(hud.root, "row-unfocusable")[0].dispatch("click");
+  assert.strictEqual(byClass(hud.root, "session-inline-feedback")[0].textContent, i18n.en.sessionFocusCheckingWindow);
+
+  const ambiguous = { ...checking, focusUnavailableReason: "local-frontend-codebuddy-ambiguous" };
+  dashboard.pushSnapshot({ sessions: [ambiguous], groups: [{ host: "host", ids: [checking.id] }] });
+  hud.pushSnapshot([ambiguous]);
+  const reason = i18n.en.sessionFocusCodeBuddyAmbiguous;
+  assert.strictEqual(byClass(dashboard.root, "focus-unavailable-reason")[0].textContent, reason);
+  assert.strictEqual(byClass(hud.root, "row-unfocusable")[0].title, reason);
+  assert.strictEqual(byClass(hud.root, "session-inline-feedback")[0].textContent, reason);
+
+  hud.pushSnapshot([{ ...checking, canFocus: true, focusUnavailableReason: null }]);
+  assert.strictEqual(byClass(hud.root, "session-inline-feedback").length, 0);
+});
+
+test("HUD and Dashboard render context usage with a percentage alone", async () => {
+  const rows = [session("qoder", { agentId: "qoder", contextUsage: { percent: 37 } })];
+  const hud = await loadHud(rows);
+  const [chip] = byClass(hud.root, "usage-chip");
+  assert.equal(chip?.textContent, "37%");
+  assert.equal(chip?.title, "37%");
+
+  const dashboard = await loadDashboard(rows);
+  assert.deepEqual(byClass(dashboard.root, "context-usage-row").map((row) => row.textContent), ["Context usage: 37%"]);
 });
 
 test("Dashboard labels a DSH desktop target as opening the app, not the terminal", async () => {
@@ -700,6 +746,110 @@ test("Dashboard keeps session automation failure feedback visible after rerender
   );
 });
 
+test("HUD status styles update live without rearming the completion bell", async () => {
+  const rows = [session("completed", { badge: "done", canFocus: true }), session("quiet")];
+  const { root, pushSnapshot } = await loadHud(rows);
+  const labels = () => byClass(root, "state-chip").map(el => el.textContent);
+  for (const hudStateLabelStyle of [undefined, "classic", "unknown"]) {
+    pushSnapshot(rows, { hudStateLabelStyle });
+    assert.deepStrictEqual(labels(), []);
+    assert.strictEqual(byClass(root, "dot").length, 2);
+    assert.strictEqual(byClass(root, "unread-bell").length, 1);
+  }
+  pushSnapshot(rows, { hudStateLabelStyle: "text" });
+  assert.deepStrictEqual(labels(), ["Done", "Idle"]);
+  assert.strictEqual(byClass(root, "dot").length, 0);
+  assert.strictEqual(byClass(root, "unread-bell").length, 1);
+  await byClass(root, "row")[0].dispatch("click");
+  assert.strictEqual(byClass(root, "unread-bell").length, 0);
+  assert.deepStrictEqual(labels(), ["Done", "Idle"]);
+
+  pushSnapshot(rows, { hudStateLabelStyle: "dot-text" });
+  assert.strictEqual(byClass(root, "dot-done").length, 1);
+  assert.strictEqual(byClass(root, "dot-idle").length, 1);
+  assert.strictEqual(byClass(root, "unread-bell").length, 0);
+  assert.deepStrictEqual(labels(), ["Done", "Idle"]);
+  pushSnapshot(rows, { hudShowStateLabels: false, hudStateLabelStyle: "text" });
+  assert.strictEqual(byClass(root, "dot").length, 2);
+  assert.deepStrictEqual(labels(), []);
+});
+
+test("HUD full labels preserve attention, subagent and interruption priority and row folding", async () => {
+  const rows = [
+    session("hidden", { hudHiddenByPreference: true, updatedAt: 100 }),
+    session("waiting", { badge: "done", pendingAttention: true, updatedAt: 100 }),
+    session("child", { badge: "done", activeSubagentCount: 1, updatedAt: 100 }),
+    session("cancelled", { badge: "interrupted", pendingAttention: true, updatedAt: 100 }),
+    session("thinking", { badge: "running", state: "thinking", updatedAt: 100 }),
+    session("executing", { badge: "running", state: "executing", updatedAt: 100 }),
+    session("working", { badge: "running", state: "working", updatedAt: 100 }),
+  ];
+  const { root, pushSnapshot } = await loadHud(rows);
+  for (const hudStateLabelStyle of ["text", "dot-text"]) {
+    pushSnapshot(rows, { hudStateLabelStyle });
+    assert.deepStrictEqual(byClass(root, "state-chip").map(el => el.textContent),
+      ["Waiting", "Multitasking", "Interrupted", "Thinking", "Executing"]);
+    assert.strictEqual(byClass(root, "unread-bell").length, 0);
+    assert.strictEqual(byClass(root, "row-folded").length, 1);
+    assert.strictEqual(byClass(root, "dot").length, hudStateLabelStyle === "text" ? 0 : 6);
+  }
+});
+
+function renderedHudRowTitles(root) {
+  return byClass(root, "row")
+    .filter((row) => !row.classList.contains("row-folded"))
+    .map((row) => byClass(row, "title")[0].textContent);
+}
+
+test("PR #1454 follow-up: HUD expands the most recently active CodeBuddy rows and matches computeHudLayout", async () => {
+  const orderedIds = ["cb5", "cb4", "cb3", "cb2", "cb1", "cb0"];
+  const updatedAt = { cb5: 500, cb4: 400, cb3: 300, cb2: 200, cb1: 100, cb0: 600 };
+  const rows = orderedIds.map((id) => session(id, { agentId: "codebuddy", updatedAt: updatedAt[id] }));
+  const snapshot = { sessions: rows, orderedIds };
+  const expected = computeHudLayout(snapshot);
+  assert.deepStrictEqual(expected.expanded.map((row) => row.id), ["cb5", "cb4", "cb3", "cb2", "cb0"]);
+  assert.deepStrictEqual(expected.folded.map((row) => row.id), ["cb1"]);
+  const hud = await loadHud(rows);
+  assert.deepStrictEqual(renderedHudRowTitles(hud.root), expected.expanded.map((row) => row.id));
+  assert.strictEqual(byClass(hud.root, "row-folded").length, 1);
+
+  const compact = computeHudLayout(snapshot, { showStateLabels: false });
+  assert.deepStrictEqual(compact.expanded.map((row) => row.id), ["cb5", "cb4", "cb0"]);
+  hud.pushSnapshot(rows, { hudShowStateLabels: false });
+  assert.deepStrictEqual(renderedHudRowTitles(hud.root), compact.expanded.map((row) => row.id));
+  assert.strictEqual(byClass(hud.root, "row-folded").length, 1);
+});
+
+test("PR #1454 follow-up: HUD expands the first rows when no CodeBuddy session exists", async () => {
+  const rows = Array.from({ length: 6 }, (_, index) => session(`s${index}`, { updatedAt: 600 - index }));
+  const snapshot = { sessions: rows, orderedIds: rows.map((row) => row.id) };
+  const hud = await loadHud(rows);
+  assert.deepStrictEqual(
+    renderedHudRowTitles(hud.root),
+    computeHudLayout(snapshot).expanded.map((row) => row.id)
+  );
+  assert.deepStrictEqual(renderedHudRowTitles(hud.root), ["s0", "s1", "s2", "s3", "s4"]);
+  assert.strictEqual(byClass(hud.root, "row-folded").length, 1);
+
+  hud.pushSnapshot(rows, { hudShowStateLabels: false });
+  assert.deepStrictEqual(
+    renderedHudRowTitles(hud.root),
+    computeHudLayout(snapshot, { showStateLabels: false }).expanded.map((row) => row.id)
+  );
+  assert.deepStrictEqual(renderedHudRowTitles(hud.root), ["s0", "s1", "s2"]);
+});
+
+test("completed temporary chat preference changes HUD rows while Dashboard keeps the same sessions", async () => {
+  const rows = [session("active", { state: "working" }),
+    session("completed-temporary", { badge: "done", hudHiddenByPreference: true })];
+  const hud = await loadHud(rows);
+  assert.strictEqual(byClass(hud.root, "row").length, 1);
+  const dashboard = await loadDashboard(rows);
+  assert.strictEqual(byClass(dashboard.root, "card").length, 2);
+  hud.pushSnapshot(rows.map(row => ({ ...row, hudHiddenByPreference: false })));
+  assert.strictEqual(byClass(hud.root, "row").length, 2);
+});
+
 test("HUD unfocusable click explains why and offers folder only for local non-webui", async () => {
   const { root } = await loadHud([
     session("local"),
@@ -718,6 +868,21 @@ test("HUD unfocusable click explains why and offers folder only for local non-we
     "This session did not provide terminal window information."
   );
   assert.strictEqual(byClass(root, "open-folder-button").length, 1);
+});
+
+test("HUD labels additional Codex profiles and keeps their cards display-only", async () => {
+  const { root } = await loadHud([
+    session("company-session", {
+      agentId: "codex",
+      displayTitle: "Build",
+      codexProfileId: "company",
+      codexProfileLabel: "Company",
+      canFocus: false,
+    }),
+  ]);
+  assert.strictEqual(byClass(root, "title")[0].textContent, "Company · Build");
+  assert.strictEqual(byClass(root, "row-unfocusable")[0].title,
+    "Switch to this profile in Codex before opening the session.");
 });
 
 test("HUD folder click sends only id and exposes open failure", async () => {
@@ -768,6 +933,7 @@ test("unfocusable and folder feedback copy exists in all supported languages", (
     "sessionFocusUnavailableRemote",
     "sessionFocusUnavailableWebui",
     "sessionFocusUnavailableMissingTerminalInfo",
+    "sessionFocusUnavailableCodexProfile",
   ];
   for (const lang of SUPPORTED_LANGS) {
     for (const key of keys) assert.ok(i18n[lang][key], `${lang}.${key} is required`);
