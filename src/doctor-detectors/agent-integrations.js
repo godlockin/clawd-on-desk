@@ -11,6 +11,7 @@ const {
 } = require("../agent-gate");
 const { getAgent } = require("../../agents/registry");
 const { commandMatchesMarker, findHookCommands } = require("../../hooks/json-utils");
+const { isOwnedKiroDesktopCommand } = require("../../hooks/kiro-desktop-install");
 const { isOwnedKiroCrewCommand } = require("../../hooks/kirocrew-command");
 const { GEMINI_HOOK_EVENTS } = require("../../hooks/gemini-install");
 const { ANTIGRAVITY_HOOK_EVENTS, HOOK_GROUP_ID: ANTIGRAVITY_HOOK_GROUP_ID } = require("../../hooks/antigravity-install");
@@ -29,6 +30,7 @@ const {
 const { parseTomlSections: parseCodewhaleTomlSections } = require("../../hooks/codewhale-install");
 const { findStandaloneBridge, listOtherOmpProfileAgentDirs } = require("../../hooks/omp-install");
 const { getAgentDescriptors } = require("./agent-descriptors");
+const { effectiveClaudeConfigDirs } = require("../../hooks/claude-config-dirs");
 const {
   commandContainsFragment,
   validateHookCommand,
@@ -42,6 +44,12 @@ const { validateOpenClawEntry } = require("./openclaw-entry-validator");
 const { inspectGrokHookFile } = require("../../hooks/grok-install");
 const { hasIncludeDirective } = require("../../hooks/openclaw-install");
 const { inspectDshTargetsSync } = require("../../hooks/dsh-install");
+const {
+  resolveMimocodeConfigTargets,
+  readMimocodeDesktopConfig,
+  resolvePluginDir: resolveMimocodePluginDir,
+} = require("../../hooks/mimocode-install");
+const { isManagedEntry } = require("../../hooks/opencode-family-jsonc");
 const minimaxInstall = require("../../hooks/minimax-install");
 
 const REPAIRABLE_AGENT_STATUSES = new Set([
@@ -111,6 +119,9 @@ function withAgentBubbleNote(detail, prefs, agentId) {
   // "permission bubbles disabled" would be misleading. Antigravity, Pi,
   // and OpenClaw are current examples.
   const agent = getAgent(agentId);
+  if (agent?.capabilities.approvalReminder && !isAgentPermissionsEnabled(prefs, agentId)) {
+    return { ...detail, permissionsEnabled: false, permissionBubbleDetail: "Kiro IDE 的确认提醒已关闭" };
+  }
   if (agent && agent.capabilities && agent.capabilities.permissionApproval === false) {
     return detail;
   }
@@ -1586,7 +1597,9 @@ function checkMergedJsoncConfig(descriptor, options) {
     if (!fileExists(options.fs, candidate)) continue;
     let tree;
     try {
-      tree = readJsonc(options.fs, candidate);
+      tree = descriptor.mimocodeDesktop
+        ? readMimocodeDesktopConfig(candidate, options.fs)
+        : readJsonc(options.fs, candidate);
     } catch (err) {
       return makeDetail(descriptor, "config-corrupt", {
         level: "warning",
@@ -1616,6 +1629,31 @@ function checkMergedJsoncConfig(descriptor, options) {
   const effective = owner || existing[0];
   // Point every downstream message at the file whose plugin array is live.
   return checkOpencodeSettings({ ...descriptor, configPath: effective.candidate }, effective.tree, options);
+}
+
+function checkKiroDesktopHooks(descriptor, options) {
+  if (!fileExists(options.fs, descriptor.configPath)) {
+    return makeDetail(descriptor, "not-connected", { level: "warning", detail: `${descriptor.configPath} missing` });
+  }
+  let settings;
+  try { settings = readJson(options.fs, descriptor.configPath); }
+  catch (err) { return makeDetail(descriptor, "config-corrupt", { level: "warning", detail: err.message }); }
+  if (!settings || !Array.isArray(settings.hooks) || (settings.version !== undefined && settings.version !== "v1")) {
+    return makeDetail(descriptor, "config-corrupt", { level: "warning", detail: "Expected Kiro IDE v1 hooks array" });
+  }
+  const entries = settings.hooks.filter(entry => entry?.action?.type === "command"
+    && isOwnedKiroDesktopCommand(entry.action.command));
+  const missing = descriptor.hookEvents.filter(trigger => !entries.some(entry => entry.trigger === trigger));
+  if (missing.length) {
+    return makeDetail(descriptor, "not-connected", { level: "warning", missingHookEvents: missing,
+      detail: `Missing Kiro IDE hooks: ${missing.join(", ")}` });
+  }
+  for (const entry of entries) {
+    const result = options.validateCommand(entry.action.command, { platform: options.platform, fs: options.fs });
+    if (!result.ok) return makeDetail(descriptor, "broken-path", { level: "warning", detail: result.issue,
+      hookCommandIssue: result.issue, scriptPath: result.scriptPath });
+  }
+  return makeDetail(descriptor, "ok", { level: null, commandCount: entries.length, detail: "Kiro IDE hooks registered, scriptPath verified" });
 }
 
 function checkFileMode(descriptor, options) {
@@ -1673,7 +1711,7 @@ function checkFileMode(descriptor, options) {
   } else {
     detail = validateCommandList(
       descriptor,
-      findHookCommands(settings, descriptor.marker, { nested: !!descriptor.nested, flatArray: !!descriptor.flatArray }),
+      findHookCommands(settings, descriptor.marker, { nested: !!descriptor.nested, flatArray: !!descriptor.flatArray, claude: descriptor.agentId === "claude-code" }),
       options
     );
   }
@@ -2485,6 +2523,17 @@ function findOpencodePluginEntry(pluginEntries, marker) {
   return null;
 }
 
+function findMimocodeDesktopPluginEntry(pluginEntries, marker, options) {
+  if (!Array.isArray(pluginEntries)) return null;
+  const cfg = { pluginDirName: marker, verifyPluginOwner: true };
+  const pluginDir = resolveMimocodePluginDir();
+  const fsImpl = options.fs || fs;
+  for (const entry of pluginEntries) {
+    if (isManagedEntry(entry, pluginDir, cfg, fsImpl)) return entry;
+  }
+  return null;
+}
+
 function findOpenClawPluginEntry(pluginPaths, marker) {
   if (!Array.isArray(pluginPaths)) return null;
   for (const entry of pluginPaths) {
@@ -2518,7 +2567,10 @@ function describeOpencodeEntryIssue(reason) {
 }
 
 function checkOpencodeSettings(descriptor, settings, options) {
-  const entry = findOpencodePluginEntry(settings && settings.plugin, descriptor.marker);
+  const entries = settings && settings.plugin;
+  const entry = descriptor.mimocodeDesktop
+    ? findMimocodeDesktopPluginEntry(entries, descriptor.marker, options)
+    : findOpencodePluginEntry(entries, descriptor.marker);
   if (!entry) {
     return makeDetail(descriptor, "not-connected", {
       level: "warning",
@@ -2906,6 +2958,57 @@ function checkDshPluginMode(descriptor, options, prefs) {
   return withAgentBubbleNote(withFix, prefs, descriptor.agentId);
 }
 
+const CLAUDE_CONFIG_DIR_SKIP_STATUSES = new Set(["not-managed", "disabled", "manual-managed"]);
+
+// Extra Claude config folders (Settings → Claude Code → Config folders) get
+// the same file check as the primary folder. They stay inside the one Claude
+// row, like Qoder's two editions: Fix re-syncs every folder, and the first
+// unhealthy folder decides the row's status when the primary is fine.
+function withClaudeConfigDirChecks(detail, descriptor, options) {
+  if (!detail || descriptor.agentId !== "claude-code" || CLAUDE_CONFIG_DIR_SKIP_STATUSES.has(detail.status)) {
+    return detail;
+  }
+  const prefs = options.prefs || {};
+  const claudePrefs = prefs.agents && prefs.agents["claude-code"];
+  const entries = claudePrefs && Array.isArray(claudePrefs.configDirs) ? claudePrefs.configDirs : [];
+  if (!entries.length || !descriptor.parentDir) return detail;
+  const effective = effectiveClaudeConfigDirs(entries, {
+    primaryDir: descriptor.parentDir,
+    env: options.env,
+    homeDir: options.homeDir,
+  });
+  if (effective.length < 2) return detail;
+
+  const checks = effective.filter((entry) => !entry.primary).map((entry) => {
+    const configPath = require("path").join(entry.dir, "settings.json");
+    if (!dirExists(options.fs, entry.dir)) {
+      return { dir: entry.dir, label: entry.label, configPath, status: "not-connected", detail: `${entry.dir} missing` };
+    }
+    const check = checkFileMode({ ...descriptor, parentDir: entry.dir, configPath }, options);
+    return { dir: entry.dir, label: entry.label, configPath, status: check.status, detail: check.detail };
+  });
+  const primaryLabel = effective[0].label;
+  const out = {
+    ...detail,
+    configDirs: [
+      { dir: effective[0].dir, label: primaryLabel, configPath: descriptor.configPath, status: detail.status, detail: detail.detail },
+      ...checks,
+    ],
+  };
+  const unhealthy = checks.filter((check) => statusLevel(check.status) === "warning");
+  if (!unhealthy.length) return out;
+  const summary = unhealthy.map((check) => `${check.label}: ${check.detail}`).join("; ");
+  if (statusLevel(detail.status) === "warning") {
+    return { ...out, detail: `${detail.detail}; ${summary}` };
+  }
+  return withAgentFixAction({
+    ...out,
+    status: unhealthy[0].status,
+    level: "warning",
+    detail: summary,
+  }, descriptor);
+}
+
 function checkAgent(descriptor, options) {
   const prefs = options.prefs || {};
   if (!isAgentIntegrationInstalled(prefs, descriptor.agentId)) {
@@ -2954,24 +3057,31 @@ function checkAgent(descriptor, options) {
   // existing directory; WorkBuddy's legacy target requires a real config file,
   // while Reasonix mirrors its own compatibility loader by preferring an
   // existing current/legacy settings file before a bare home.
+  if (descriptor.agentId === "mimocode" && descriptor.managedHomeDir) {
+    const targets = resolveMimocodeConfigTargets({ ...options, homeDir: options.homeDir || descriptor.managedHomeDir });
+    descriptor = { ...descriptor, ...targets[0], configTargets: targets };
+  }
   const configTargets = Array.isArray(descriptor.configTargets) ? descriptor.configTargets : [];
-  if (descriptor.agentId === "qoder" && configTargets.length) {
-    // Both editions can be installed at once. A healthy international config
-    // must not hide missing/broken hooks in the CN config (or vice versa).
+  if ((descriptor.agentId === "qoder" || descriptor.agentId === "mimocode") && configTargets.length) {
+    // Both editions can be installed at once. A healthy profile must not
+    // hide a missing/broken registration in the other one.
     const checks = configTargets
       .filter((target) => dirExists(options.fs, target.parentDir))
       .map((target) => checkFileMode({ ...descriptor, ...target }, options));
     if (checks.length) {
-      const detail = checks.find((check) => check.status !== "ok") || checks[0];
-      const fixable = checks.map((check) => withAgentFixAction(check, descriptor))
+      // MiMo preflights all profiles. A parse failure blocks the entire repair.
+      const blocked = descriptor.agentId === "mimocode" && checks.find(check => check.status === "config-corrupt");
+      const detail = blocked || checks.find((check) => check.status !== "ok") || checks[0];
+      const fixable = !blocked && checks.map((check) => withAgentFixAction(check, descriptor))
         .find((check) => check.fixAction);
-      return {
+      const combined = {
         ...detail,
         detail: checks.map((check) => check.detail).join("; "),
         configTargets: checks.map(({ configPath, status }) => ({ configPath, status })),
         commandCount: checks.reduce((count, check) => count + (check.commandCount || 0), 0),
         ...(fixable ? { fixAction: fixable.fixAction } : {}),
       };
+      return withAgentBubbleNote(combined, prefs, descriptor.agentId);
     }
   }
   const activeTarget = descriptor.preferExistingConfigFile
@@ -3003,7 +3113,9 @@ function checkAgent(descriptor, options) {
   descriptor = effectiveDescriptor;
 
   let detail;
-  if (descriptor.configMode === "file") {
+  if (descriptor.configMode === "kiro-ide-hooks") {
+    detail = checkKiroDesktopHooks(descriptor, options);
+  } else if (descriptor.configMode === "file") {
     detail = checkFileMode(descriptor, options);
   } else if (descriptor.configMode === "copilot-hooks") {
     detail = checkCopilotHooksMode(descriptor, options);
@@ -3175,7 +3287,11 @@ function checkAgentIntegrations(options = {}) {
     v2Host: options.v2Host,
   };
   const descriptors = options.descriptors || getAgentDescriptors();
-  const details = descriptors.map((descriptor) => checkAgent(descriptor, detectorOptions));
+  const details = descriptors.map((descriptor) => withClaudeConfigDirChecks(
+    checkAgent(descriptor, detectorOptions),
+    descriptor,
+    detectorOptions
+  ));
   const summary = summarize(details);
   return {
     id: "agent-integrations",

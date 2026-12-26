@@ -161,7 +161,14 @@ async function downloadHttpsBuffer(rawUrl, options = {}) {
       method: "GET",
       path: `${url.pathname}${url.search}`,
       headers: { "User-Agent": "Clawd-Codex-Pet-Importer" },
-      lookup: (_hostname, _opts, cb) => cb(null, resolved.address, resolved.family),
+      // Node asks for all addresses at once when autoSelectFamily is on, its default since v20.
+      // Like dns.lookup, answer on a later tick so the socket has its error handlers attached
+      // before a connection attempt can fail synchronously.
+      lookup: (_hostname, opts, cb) => process.nextTick(() => (opts && opts.all
+        ? cb(null, [resolved])
+        : cb(null, resolved.address, resolved.family))),
+      // A shared agent could reuse a free socket whose peer was never checked by this lookup.
+      agent: false,
       timeout: options.timeoutMs || 30000,
     }, (res) => {
       const status = res.statusCode || 0;
@@ -199,6 +206,8 @@ async function downloadHttpsBuffer(rawUrl, options = {}) {
         chunks.push(chunk);
       });
       res.on("end", () => resolve(Buffer.concat(chunks, total)));
+      // A truncated response fails on res without emitting an error on req.
+      res.on("error", () => reject(new Error("Codex Pet download was interrupted")));
     });
     req.on("timeout", () => req.destroy(new Error("Codex Pet download timed out")));
     req.on("error", reject);
