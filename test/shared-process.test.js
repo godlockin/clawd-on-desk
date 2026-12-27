@@ -162,6 +162,46 @@ describe("createPidResolver()", () => {
     const { pidChain } = resolve();
     assert.ok(pidChain.length <= 1);
   });
+
+  it("identifies t3code ancestor as terminal and stable pid on Linux", () => {
+    const { loadSharedProcessWithMock } = require("./helpers/load-shared-process-with-mock");
+    const { mod, cleanup } = loadSharedProcessWithMock({
+      platform: "linux",
+      execFileSyncMock: (command, args) => {
+        const invocation = `${command} ${args.join(" ")}`;
+        if (invocation === "ps -o ppid= -p 100") return "200\n";
+        if (invocation === "ps -o comm= -p 100") return "bash\n";
+        if (invocation === "ps -o ppid= -p 200") return "300\n";
+        if (invocation === "ps -o comm= -p 200") return "claude\n";
+        if (invocation === "ps -o ppid= -p 300") return "400\n";
+        if (invocation === "ps -o comm= -p 300") return "t3code\n";
+        if (invocation === "ps -o ppid= -p 400") return "500\n";
+        if (invocation === "ps -o comm= -p 400") return "t3code\n";
+        if (invocation === "ps -o ppid= -p 500") return "600\n";
+        if (invocation === "ps -o comm= -p 500") return "gnome-shell\n";
+        if (invocation === "ps -o ppid= -p 600") return "1\n";
+        if (invocation === "ps -o comm= -p 600") return "systemd\n";
+        const err = new Error(`unexpected command: ${invocation}`);
+        err.code = "ENOENT";
+        throw err;
+      },
+    });
+    try {
+      const cfg = mod.getPlatformConfig();
+      assert.ok(cfg.terminalNames.has("t3code"));
+      const resolve = mod.createPidResolver({
+        ...LIVE_GATE,
+        platformConfig: cfg,
+        agentNames: { mac: new Set(["claude"]), linux: new Set(["claude"]) },
+        startPid: 100,
+      });
+      const result = resolve();
+      assert.strictEqual(result.terminalPid, 400);
+      assert.strictEqual(result.stablePid, 400);
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 describe("createPidResolver() — POSIX Desktop preference boundary", () => {
@@ -670,6 +710,55 @@ describe("createPidResolver() — herdr bridge (mocked, #1139)", () => {
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
+// createPidResolver() — cmux 2.0 wrapper chain (#1506)
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("createPidResolver() — cmux 2.0 wrapper chain (#1506)", () => {
+  const { loadSharedProcessWithMock } = require("./helpers/load-shared-process-with-mock");
+
+  it("issue #1506: keeps cmux-tui as stablePid and includes it in pidChain", () => {
+    const tree = new Map([
+      [100, { ppid: 110, comm: "/Users/me/.local/bin/node", command: "node hooks/clawd-hook.js" }],
+      [110, { ppid: 200, comm: "/Users/me/.local/bin/claude", command: "claude" }],
+      [200, { ppid: 300, comm: "/bin/zsh", command: "-zsh" }],
+      [300, { ppid: 400, comm: "cmux-holder", command: "cmux-holder" }],
+      [400, { ppid: 1, comm: "/Applications/cmux RC.app/Contents/Resources/bin/cmux-tui", command: "cmux-tui" }],
+    ]);
+    const { mod, cleanup } = loadSharedProcessWithMock({
+      platform: "darwin",
+      env: { TMUX: undefined, TMUX_PANE: undefined, HERDR_ENV: undefined },
+      execFileSyncMock(command, args) {
+        assert.strictEqual(command, "ps", `unexpected command ${command}`);
+        const row = tree.get(Number(args[3]));
+        if (!row) {
+          const err = new Error(`unexpected PID ${args[3]}`);
+          err.code = "ENOENT";
+          throw err;
+        }
+        if (args[1] === "ppid=") return `${row.ppid}\n`;
+        if (args[1] === "comm=") return `${row.comm}\n`;
+        if (args[1] === "command=") return `${row.command}\n`;
+        throw new Error(`unexpected ps probe ${args[1]}`);
+      },
+    });
+    try {
+      const resolve = mod.createPidResolver({
+        ...LIVE_GATE,
+        platformConfig: mod.getPlatformConfig(),
+        agentNames: { mac: new Set(["claude"]), linux: new Set(["claude"]) },
+        startPid: 100,
+      });
+      const result = resolve();
+      assert.strictEqual(result.agentPid, 110);
+      assert.strictEqual(result.stablePid, 400);
+      assert.deepStrictEqual(result.pidChain, [100, 110, 200, 300, 400]);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
 // buildElectronLaunchConfig()
 // ═════════════════════════════════════════════════════════════════════════════
 
@@ -712,7 +801,7 @@ describe("buildElectronLaunchConfig()", () => {
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
-// createPidResolver() — Windows PowerShell / Get-CimInstance path (win32 only)
+// createPidResolver() — Windows PowerShell / native ancestry path (win32 only)
 // ═════════════════════════════════════════════════════════════════════════════
 
 describe("createPidResolver() — Windows PowerShell path", { skip: process.platform !== "win32" }, () => {
@@ -758,7 +847,7 @@ describe("createPidResolver() — Windows PowerShell path", { skip: process.plat
     assert.deepStrictEqual(seen, [3000, 3000, 3000, 3000, 3000, 3000, 5000, 5000]);
   });
 
-  it("requests only the required CIM properties while preserving full CLI and foreground metadata", () => {
+  it("uses bounded native Win32/NT ancestry walk without WMI while preserving full CLI and foreground metadata", () => {
     let seen;
     withMockedExec((file, args, options) => {
       seen = { file, args, options };
@@ -767,18 +856,22 @@ describe("createPidResolver() — Windows PowerShell path", { skip: process.plat
         { pid: 301, name: "codex.exe", ppid: 302, cmd: "codex --model test", startIdentity: "agent-start" },
         { pid: 302, name: "windowsterminal.exe", ppid: 303, startIdentity: "terminal-start" },
         { pid: 303, name: "explorer.exe", ppid: 0 },
-      ], { hwnd: "123456", pid: 302, className: "CASCADIA_HOSTING_WINDOW_CLASS" });
+      ], { hwnd: "123456", pid: 302, className: "CASCADIA_HOSTING_WINDOW_CLASS", processName: "WindowsTerminal.exe" });
     }, () => {
       const result = createPidResolver({ ...LIVE_GATE, platformConfig: getPlatformConfig(), startPid: 300,
         agentNames: { win: new Set(["codex.exe"]) } })();
       assert.strictEqual(seen.file, "powershell.exe");
       assert.deepStrictEqual(seen.args.slice(0, 5), ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"]);
       const script = seen.args[5];
-      assert.strictEqual(script.includes("Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CommandLine,CreationDate -ErrorAction SilentlyContinue"), true, "CIM requests exactly the required five properties");
-      assert.match(script, /Select-Object ProcessId, ParentProcessId, Name, CommandLine, @\{Name='StartIdentity';Expression=\{try \{ \$_\.CreationDate\.ToUniversalTime\(\)\.Ticks\.ToString\(\)/);
+      assert.strictEqual(script.includes("Get-CimInstance"), false, "must not query WMI Get-CimInstance");
+      assert.strictEqual(script.includes("Win32_Process"), false, "must not enumerate Win32_Process");
+      assert.match(script, /NtQueryInformationProcess/);
+      assert.match(script, /QueryFullProcessImageName/);
+      assert.match(script, /GetProcessTimes/);
+      assert.match(script, /\[ClawdWin32\]::Walk\(300, 8\)/);
       assert.match(script, /Add-Type -TypeDefinition \$typeDef/);
-      assert.match(script, /\[ClawdWin32\]::GetForegroundWindow\(\)/);
-      assert.match(script, /\[ClawdWin32\]::GetWindowThreadProcessId/);
+      assert.match(script, /GetForegroundWindow\(\)/);
+      assert.match(script, /GetWindowThreadProcessId/);
       assert.strictEqual(result.stablePid, 302, "CLI/noarg retains the terminal anchor");
       assert.strictEqual(result.agentPid, 301);
       assert.strictEqual(result.agentCommandLine, "codex --model test");
