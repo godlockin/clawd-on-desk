@@ -130,6 +130,36 @@ describe("floating-window-runtime", () => {
     ]);
   });
 
+  it("passes keepPending through and leaves open bubbles alone without an owner", () => {
+    const calls = [];
+    createFloatingWindowRuntime({
+      hidePermissionSurfacesForPet: (options) => calls.push(options),
+    }).hideFloatingSurfacesForPet({ keepPending: true });
+    createFloatingWindowRuntime({
+      getPendingPermissions: () => [{ bubble: makeWindow("live", calls) }],
+    }).hideFloatingSurfacesForPet({ keepPending: true });
+
+    assert.deepStrictEqual(calls, [{ keepPending: true }]);
+  });
+
+  it("repositions the update bubble after restoring permissions and before syncing visibility with keepPending", () => {
+    const calls = [];
+    const runtime = createFloatingWindowRuntime({
+      hidePermissionSurfacesForPet: (options) => calls.push(["permission", options]),
+      repositionUpdateBubble: () => calls.push(["repositionUpdate"]),
+      syncUpdateBubbleVisibility: (...args) => calls.push(["syncUpdate", ...args]),
+      suspendUpdateBubbleForPet: () => calls.push(["suspendUpdate"]),
+    });
+
+    runtime.hideFloatingSurfacesForPet({ keepPending: true });
+
+    assert.deepStrictEqual(calls, [
+      ["permission", { keepPending: true }],
+      ["repositionUpdate"],
+      ["syncUpdate"],
+    ]);
+  });
+
   it("coordinates fullscreen suppression without dismissing floating content", () => {
     const calls = [];
     const runtime = createFloatingWindowRuntime({
@@ -148,5 +178,31 @@ describe("floating-window-runtime", () => {
       ["permission", false],
       ["update", "resume"],
     ]);
+  });
+});
+
+describe("#1275: fullscreen suppression scope", () => {
+  it("#1275: pet-only entry keeps approvals visible while suspending the update bubble", () => {
+    const calls = [];
+    const runtime = createFloatingWindowRuntime({
+      setPermissionSurfacesFullscreenSuppressed: (value) => calls.push(["permission", value]),
+      suspendUpdateBubbleForFullscreen: () => calls.push(["update", "suspend"]),
+    });
+    runtime.setFullscreenSuppressedForPet(true, { includePermissionSurfaces: false });
+    assert.deepStrictEqual(calls, [["update", "suspend"]]);
+  });
+
+  it("#1275: exit clears approvals even when the new scope excludes them", () => {
+    const calls = [];
+    const runtime = createFloatingWindowRuntime({
+      setPermissionSurfacesFullscreenSuppressed: (value) => calls.push(["permission", value]),
+      suspendUpdateBubbleForFullscreen: () => calls.push(["update", "suspend"]),
+      resumeUpdateBubbleFromFullscreen: () => calls.push(["update", "resume"]),
+    });
+    runtime.setFullscreenSuppressedForPet(true);
+    assert.deepStrictEqual(calls, [["permission", true], ["update", "suspend"]]);
+    calls.length = 0;
+    runtime.setFullscreenSuppressedForPet(false, { includePermissionSurfaces: false });
+    assert.deepStrictEqual(calls, [["permission", false], ["update", "resume"]]);
   });
 });
