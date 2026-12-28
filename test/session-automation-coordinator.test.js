@@ -103,7 +103,8 @@ test("the trust offer ignores an external review hold, but sweep and resolveIfAl
   const resolved = [];
   const store = createSessionAutomationStore({ maxRecords: 8 });
   const held = toolEntry({ reviewHold: true });
-  const ordinary = toolEntry({ reviewHold: false });
+  const ordinary = toolEntry({ reviewHold: true });
+  let showWarningCalls = 0;
   pending.push(held, ordinary);
   const coordinator = createSessionAutomationCoordinator({
     store,
@@ -122,30 +123,33 @@ test("the trust offer ignores an external review hold, but sweep and resolveIfAl
     beginConfirmation: () => true,
     endConfirmation: () => {},
     restoreBubble: () => {},
-    isWarningDismissed: () => true,
-    showWarning: async () => ({ confirmed: true }),
+    isWarningDismissed: () => false,
+    showWarning: async () => {
+      showWarningCalls++;
+      return { confirmed: true };
+    },
     makeGrantId: () => "grant-review",
   });
 
   assert.equal(coordinator.canOfferSessionTrust(held), true, "trust must still be offered on a held card");
   assert.equal(coordinator.canOfferSessionTrust(ordinary), true);
 
-  // Committing the grant keeps the held request pending and sweeps only the
-  // sibling whose gate cleared it.
+  // An existing grant can resolve the card that the user explicitly clicked,
+  // even while its review hold is present. The untouched sibling remains
+  // subject to the strict review gate.
   const result = store.compareAndSet(
     { agentId: "claude-code", sessionId: "local|claude-code|s1" },
     "auto-tools",
     { nextGrantId: "grant-review", displayLabel: "s1" }
   );
   assert.equal(result.status, "applied");
-  assert.equal(coordinator.sweep({ agentId: "claude-code", sessionId: "local|claude-code|s1" }), 1);
-  assert.deepEqual(resolved, [ordinary]);
-  assert.deepEqual(pending, [held], "a held request is never released by the grant");
-  assert.equal(
-    coordinator.resolveIfAllowed(held, { mode: "auto-tools" }),
-    false,
-    "and it stays unreleasable while the review holds it"
-  );
+  assert.equal((await coordinator.requestEntryTrust(held)).status, "equivalent");
+  assert.equal(showWarningCalls, 0, "an existing auto-tools grant must not show the trust warning");
+  assert.deepEqual(resolved, [held]);
+  assert.deepEqual(pending, [ordinary]);
+  assert.equal(coordinator.sweep({ agentId: "claude-code", sessionId: "local|claude-code|s1" }), 0);
+  assert.deepEqual(resolved, [held]);
+  assert.deepEqual(pending, [ordinary], "the other held card stays pending");
 });
 
 test("desktop trust applies one grant and safe-sweeps only eligible tool siblings", async () => {
@@ -346,6 +350,58 @@ test("Dashboard forwards its warning parent without trusting renderer payload fi
 
   assert.equal(result.status, "cancelled");
   assert.deepEqual(warnings, [{ warningParent }]);
+});
+
+test("in-flight Dashboard confirmation is cancelled by identity, agent and lifecycle cleanup", async () => {
+  for (const clear of ["identity", "agent", "lifecycle"]) {
+    const warning = deferred(), h = createHarness({ showWarning: () => warning.promise });
+    const identity = { agentId: "claude-code", sessionId: "local|claude-code|s1" };
+    const granting = h.coordinator.setSessionAutomationOverride({ sessionId: identity.sessionId, mode: "auto-tools" });
+    if (clear === "identity") h.coordinator.clearIdentity(identity);
+    else if (clear === "agent") h.coordinator.clearAgent(identity.agentId);
+    else h.coordinator.onSessionLifecycleEnd(identity);
+    h.sessions.set(identity.sessionId, { ...h.sessions.get(identity.sessionId) });
+    warning.resolve({ confirmed: true });
+    assert.equal((await granting).status, "unavailable", clear);
+    assert.equal(h.store.list().length, 0);
+  }
+});
+
+test("Dashboard confirmation keeps a stricter grant installed while its warning is open", async () => {
+  const warning = deferred(), h = createHarness({ globalMode: "unattended", showWarning: () => warning.promise });
+  const identity = { agentId: "claude-code", sessionId: "local|claude-code|s1" };
+  const granting = h.coordinator.setSessionAutomationOverride({ sessionId: identity.sessionId, mode: "auto-tools" });
+  h.store.compareAndSet(identity, "off", { expectedGrantId: null, nextGrantId: "off-during-dashboard-warning" });
+  warning.resolve({ confirmed: true });
+  assert.equal((await granting).status, "stale");
+  assert.equal(h.store.get(identity).mode, "off");
+  assert.equal(h.coordinator.getEffectiveMode(toolEntry()), "off");
+});
+
+test("confirmation capacity is bounded and cancellation, throw and success release their slots", async () => {
+  const warnings = [], h = createHarness({ showWarning: () => new Promise(resolve => warnings.push(resolve)) });
+  const first = Array.from({ length: 64 }, () => h.coordinator.setSessionAutomationOverride({
+    sessionId: "local|claude-code|s1", mode: "auto-tools" }));
+  assert.equal(warnings.length, 64);
+  assert.equal((await h.coordinator.setSessionAutomationOverride({ sessionId: "local|claude-code|s1", mode: "auto-tools" })).status,
+    "unavailable", "a full warning guard set must not bypass confirmation");
+  warnings.splice(0).forEach(resolve => resolve({ confirmed: false }));
+  assert.equal((await Promise.all(first)).every(result => result.status === "cancelled"), true);
+  const second = Array.from({ length: 64 }, () => h.coordinator.setSessionAutomationOverride({
+    sessionId: "local|claude-code|s1", mode: "auto-tools" }));
+  assert.equal(warnings.length, 64, "all cancelled warnings released their slots");
+  h.coordinator.clearAgent("claude-code");
+  const next = h.coordinator.setSessionAutomationOverride({ sessionId: "local|claude-code|s1", mode: "auto-tools" });
+  assert.equal(warnings.length, 65, "lifecycle invalidation releases slots before old warnings settle");
+  warnings.pop()({ confirmed: true });
+  assert.equal((await next).status, "applied");
+  warnings.splice(0).forEach(resolve => resolve({ confirmed: true }));
+  assert.equal((await Promise.all(second)).every(result => result.status === "unavailable"), true);
+  assert.equal(h.store.list().length, 1, "old cancelled guards cannot overwrite the new authorization");
+  const throwing = createHarness({ showWarning: async () => { throw new Error("intentional warning failure"); } });
+  for (let i = 0; i < 65; i++) assert.equal((await throwing.coordinator.setSessionAutomationOverride({
+    sessionId: "local|claude-code|s1", mode: "auto-tools" })).status, "cancelled");
+  assert.equal(throwing.store.list().length, 0, "warning errors cannot authorize or exhaust guards");
 });
 
 test("session lifecycle and agent cleanup cancel candidates and clear memory records", async () => {

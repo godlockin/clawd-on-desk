@@ -572,14 +572,17 @@ module.exports = function initUpdateBubble(ctx) {
       measuredHeight = 0;
       repositionUpdateBubble();
       if (win && !win.isDestroyed()) {
-        win.webContents.send("update-bubble-show", payload);
+        // Progress can arrive while the page is still loading; the payload
+        // captured here would then overwrite it once loading finishes.
+        win.webContents.send("update-bubble-show", activePayload);
         syncVisibility();
         notifyOrbitGeometryChanged();
       }
     };
 
     if (win.webContents.isLoading()) {
-      win.webContents.once("did-finish-load", send);
+      // isLoading() is still true during did-finish-load, so showPresentationWindow would skip the first bubble.
+      win.webContents.once("did-stop-loading", send);
     } else {
       send();
     }
@@ -592,6 +595,30 @@ module.exports = function initUpdateBubble(ctx) {
     return new Promise((resolve) => {
       resolveAction = resolve;
     });
+  }
+
+  // Refreshes a visible download in place. Returns true when the progress was
+  // accepted into the presentation, even if the window cannot show it yet.
+  function setUpdateBubbleProgress(progress) {
+    if (!presentationActive || !activePayload) return false;
+    const payload = activePayload;
+    // A preparing download carries { percent: null }, so the gate is the
+    // presence of the progress object, not the value inside it.
+    if (payload.mode !== "downloading" || !payload.progress || typeof payload.progress !== "object") {
+      return false;
+    }
+    activePayload = {
+      ...payload,
+      message: progress.message,
+      progress: { ...payload.progress, percent: progress.percent },
+    };
+    // The page still receives messages while the window is hidden, and a
+    // download bubble created under manual Hide is shown again without a
+    // replay of its payload. Sending regardless of visibility keeps the page
+    // current: applyProgress only edits text and the bar width.
+    if (!bubble || bubble.isDestroyed() || bubble.webContents.isLoading()) return true;
+    bubble.webContents.send("update-bubble-progress", { percent: progress.percent, message: progress.message });
+    return true;
   }
 
   function hideUpdateBubble() {
@@ -754,6 +781,7 @@ module.exports = function initUpdateBubble(ctx) {
 
   return {
     showUpdateBubble,
+    setUpdateBubbleProgress,
     hideUpdateBubble,
     repositionUpdateBubble,
     handleUpdateBubbleAction,
