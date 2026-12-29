@@ -69,6 +69,9 @@ contextBridge.exposeInMainWorld("dashboardAPI", {
   refreshKimiQuota: () => ipcRenderer.invoke("dashboard:refresh-kimi-quota"),
   focusSession: (sessionId) => ipcRenderer.send("dashboard:focus-session", sessionId),
   hideSession: (sessionId) => ipcRenderer.invoke("dashboard:hide-session", sessionId),
+  ...(process.platform === "win32" ? {
+    openSessionInTerminal: (sessionId) => ipcRenderer.invoke("dashboard:open-session-terminal", sessionId),
+  } : {}),
   openSessionFolder: (sessionId) => ipcRenderer.invoke("dashboard:open-session-folder", sessionId),
   setSessionAlias: (payload) => ipcRenderer.invoke("dashboard:set-session-alias", payload),
   setSessionAutomationOverride: (payload) =>
@@ -78,6 +81,8 @@ contextBridge.exposeInMainWorld("dashboardAPI", {
   getSessionHistory: () => ipcRenderer.invoke("dashboard:get-session-history"),
   resumeSession: (payload) => ipcRenderer.invoke("dashboard:resume-session", payload),
   ackCompletion: (sessionId) => ipcRenderer.invoke("session:ack-completion", sessionId),
+  setSessionManualUnread: (payload) =>
+    ipcRenderer.invoke("dashboard:set-session-manual-unread", payload),
   onSessionSnapshot: (cb) => {
     if (typeof cb !== "function") return () => {};
     snapshotListeners.add(cb);

@@ -173,6 +173,10 @@ describe("package build config", () => {
       "build.files should include assets/accessories/**/*"
     );
     assert.ok(
+      pkg.build.files.includes("assets/juggling/**/*"),
+      "build.files should include assets/juggling/**/*"
+    );
+    assert.ok(
       pkg.build.asarUnpack.includes("assets/accessories/**/*"),
       "asarUnpack should include assets/accessories/**/*"
     );
@@ -218,7 +222,7 @@ describe("package build config", () => {
 
   describe("target-native Koffi packaging", () => {
     it("pins the reviewed Koffi line and prunes only through the afterPack hook", () => {
-      assert.strictEqual(pkg.dependencies.koffi, "2.16.3");
+      assert.strictEqual(pkg.dependencies.koffi, "2.16.4");
       assert.strictEqual(pkg.build.afterPack, "scripts/after-pack-koffi.js");
       assert.strictEqual(pkg.scripts["audit:native-package"], "node scripts/audit-packaged-native.js");
       assert.strictEqual(pkg.scripts["verify:updater-metadata"], "node scripts/verify-updater-metadata.js");
