@@ -5,6 +5,7 @@ const EventEmitter = require("node:events");
 const fs = require("node:fs");
 const Module = require("node:module");
 const path = require("node:path");
+const vm = require("node:vm");
 const { describe, it } = require("node:test");
 
 const DASHBOARD_MODULE_PATH = require.resolve("../src/dashboard");
@@ -232,6 +233,7 @@ describe("dashboard window", () => {
       }),
       getSessionSnapshot: () => ({ sessions: [], groups: [] }),
       getI18n: () => ({ lang: "en", translations: {} }),
+      onSessionListShown: options.onSessionListShown,
     });
 
     return {
@@ -687,6 +689,28 @@ describe("dashboard window", () => {
       !channels.some((channel) => channel.startsWith("dashboard:quick-")),
       "no keyboard-mode traffic is emitted on Linux"
     );
+  });
+
+  // Promoting the borrowed page really puts the ordinary list on screen, so it
+  // must count as seen exactly like showDashboard does — otherwise the
+  // attention marker would survive a Dashboard the user is looking at.
+  it("counts the list as shown when the borrowed page is promoted to the ordinary window", () => {
+    const shown = [];
+    const { dashboard, getCreatedWindow } = createWindowHarness({
+      onSessionListShown: () => shown.push("shown"),
+    });
+
+    dashboard.showDashboard();
+    const win = getCreatedWindow();
+    win.emitReadyToShow();
+    assert.strictEqual(shown.length, 1, "the ordinary open counts as seen once");
+
+    dashboard.promoteToOrdinaryWindow();
+    assert.strictEqual(win.visible, true);
+    assert.strictEqual(shown.length, 2, "the promotion counts as seen once more");
+
+    dashboard.promoteToOrdinaryWindow();
+    assert.strictEqual(shown.length, 3, "every promotion is an ordinary open");
   });
 
   it("does not write user geometry while the page is borrowed", () => {
@@ -1708,6 +1732,32 @@ describe("dashboard window", () => {
     assert.match(rendererSource, /computeQuotaSummarySignature\(accountQuota\)/);
     assert.match(rendererSource, /if \(signature === lastQuotaSummarySignature\) return;/);
     assert.match(rendererSource, /resetDateFormatterLang !== lang/);
+  });
+
+  it("PR #1196 follow-up: Dashboard labels default Codex by provider only alongside an extra local profile", () => {
+    const rendererSource = fs.readFileSync(path.join(__dirname, "..", "src", "dashboard-renderer.js"), "utf8");
+    const functionSource = rendererSource.match(/function buildQuotaSourceHeader\([\s\S]*?^}/m);
+    assert.ok(functionSource);
+    const buildHeader = vm.runInNewContext(functionSource[0] + "\n buildQuotaSourceHeader", {
+      t: (key) => key,
+      quotaStaleAfterMs: () => 100000000,
+      formatAsOf: () => "stale",
+    });
+    const currentQuota = { lastSeenAt: Date.now() };
+    for (const [provider, heading] of [
+      ["codexQuota", "dashboardQuotaSectionCodex"],
+      ["codexSparkQuota", "dashboardQuotaSectionCodexSpark"],
+    ]) {
+      const local = { sourceKey: null, host: null, multiSource: true };
+      assert.equal(buildHeader(local, currentQuota, null, provider), "dashboardQuotaSourceLocal");
+      assert.equal(buildHeader({ ...local, hasExtraCodexProfile: true }, currentQuota, null, provider), heading);
+    }
+    assert.equal(buildHeader({
+      sourceKey: "codex-profile:company", host: "Company", multiSource: false,
+    }, currentQuota, null, "codexQuota"), "Company");
+    assert.equal(buildHeader({
+      sourceKey: null, host: null, multiSource: false,
+    }, currentQuota, null, "codexQuota"), null);
   });
 
   it("does not replace an open session automation picker on the one-second render tick", () => {

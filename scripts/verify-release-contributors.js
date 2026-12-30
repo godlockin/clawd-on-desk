@@ -43,7 +43,31 @@ const IDENTITY_OVERRIDES = new Map(Object.entries({
   "letichen@tencent.com": "LetitiaChan",
   "mediratta@gmail.com": "anupamme",
   "daecom2005@gmail.com": "52mzd",
+  "quantai520@outlook.com": "quantai1314",
+  "2550975@tongji.edu.cn": "tianxingjian2406",
+  "jyh19310302@gmail.com": "yunho09",
+  "joel.suazo@is-c.cl": "integrasoft-c",
+  "sabinabd@amazon.com": "zero-or-one",
+  "aminorsh@gmail.com": "Aminorsh",
+  "daijx66@gmail.com": "daijx-ai",
+  "nallamo2016@gmail.com": "AllanOliveiraM",
+  "yike001@e.ntu.edu.sg": "Yike-Ye",
+  "sunfleeting@gmail.com": "sunfleeting-debug",
+  "386476500@qq.com": "du-xinyi",
+  "inferzhang@tencent.com": "XYZliang",
+  "commiyou@gmail.com": "commiyou",
+  "mail@richardkramer.de": "richard-kramer",
+  "ypjn@eastons-macbook-air.local": "ypjn",
+  "laryy3198049125@gmail.com": "PGTea",
+  "pwb0127@gmail.com": "wbluke",
+  "223556219+copilot@users.noreply.github.com": null,
 }));
+
+// #1478 merged an old branch (root 02d00a40 to tip 7487f73c) into main, bringing
+// in March-April history that is not in v1.7.0. Exclude that ancestry by its tip
+// instead of filtering by date, which would also drop wbluke's April 16 commit
+// from #1478 that belongs to this release.
+const INHERITED_OLD_HISTORY_TIP = "7487f73c46b75bafe80acd0c8a7fd71b48766467";
 
 function parseVersion(value) {
   const match = String(value || "").match(/^v?(\d+)\.(\d+)\.(\d+)(?:-|$)/);
@@ -119,7 +143,12 @@ function verifyReleaseContributors(options = {}) {
 
   let logText = "";
   try {
-    logText = runGit(["log", `${previousTag}..HEAD`, "--format=%aE%x00%aN%x00%B%x1e"]);
+    logText = runGit([
+      "log",
+      `${previousTag}..HEAD`,
+      `^${INHERITED_OLD_HISTORY_TIP}`,
+      "--format=%aE%x00%aN%x00%B%x1e",
+    ]);
   } catch (err) {
     return { ok: false, version, previousTag, handles: [], errors: [`could not inspect ${previousTag}..HEAD: ${err.message}`] };
   }

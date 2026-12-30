@@ -51,6 +51,22 @@ function validCatalog(overrides = {}) {
 }
 
 describe("official theme catalog validation", () => {
+  it("keeps legacy entries official and preserves validated community attribution", () => {
+    const legacy = catalog.validateCatalogDocument(validCatalog());
+    assert.strictEqual(legacy.catalog.themes[0].category, "official");
+    const entry = validEntry({ category: "community", author: "Artist / 画师" });
+    delete entry.showcase;
+    const result = catalog.validateCatalogDocument(validCatalog({ themes: [entry] }));
+    assert.strictEqual(result.ok, true);
+    assert.strictEqual(result.catalog.themes[0].category, "community");
+    assert.strictEqual(result.catalog.themes[0].author, "Artist / 画师");
+    assert.strictEqual(result.catalog.themes[0].showcase, null);
+    for (const fields of [{ category: "other" }, { category: null }, { author: undefined },
+      { author: "" }, { author: " Artist " }, { author: "a\nb" }, { author: "x".repeat(161) }, { author: null }]) {
+      assert.strictEqual(catalog.validateCatalogDocument(validCatalog({ themes: [{ ...entry, ...fields }] })).ok, false);
+    }
+  });
+
   it("accepts a well-formed catalog", () => {
     const result = catalog.validateCatalogDocument(validCatalog());
     assert.strictEqual(result.ok, true, JSON.stringify(result.errors));
@@ -286,7 +302,7 @@ describe("official theme catalog cache", () => {
   it("round-trips a validated catalog and discards a tampered cache", () => {
     const parsed = catalog.parseCatalogText(JSON.stringify(validCatalog()));
     assert.strictEqual(parsed.ok, true);
-    assert.strictEqual(catalog.writeCatalogCache({ userDataDir: tmp, catalog: parsed.catalog }), true);
+    assert.strictEqual(catalog.writeCatalogCache({ userDataDir: tmp, catalog: parsed.document }), true);
     const read = catalog.readCatalogCache({ userDataDir: tmp });
     assert.strictEqual(read.catalogVersion, 1);
     assert.strictEqual(read.themes[0].id, "hash-sage");
@@ -295,6 +311,50 @@ describe("official theme catalog cache", () => {
     const tampered = JSON.parse(fs.readFileSync(cachePath, "utf8"));
     tampered.catalogVersion = 99;
     fs.writeFileSync(cachePath, JSON.stringify(tampered), "utf8");
+    assert.strictEqual(catalog.readCatalogCache({ userDataDir: tmp }), null);
+  });
+
+  it("round-trips the published document of entries that omit optional fields", () => {
+    const sparse = validEntry();
+    delete sparse.description;
+    delete sparse.showcase;
+    delete sparse.preview;
+    const parsed = catalog.parseCatalogText(JSON.stringify(validCatalog({ themes: [sparse] })));
+    assert.strictEqual(parsed.ok, true, JSON.stringify(parsed.errors));
+    assert.strictEqual(parsed.catalog.themes[0].showcase, null, "normalized catalog carries placeholders");
+    assert.strictEqual(catalog.writeCatalogCache({ userDataDir: tmp, catalog: parsed.document }), true);
+
+    const read = catalog.readCatalogCache({ userDataDir: tmp });
+    assert.notStrictEqual(read, null);
+    assert.strictEqual(read.catalogVersion, parsed.catalog.catalogVersion);
+    assert.deepStrictEqual(read.themes, parsed.catalog.themes);
+    assert.strictEqual(read.themes[0].showcase, null);
+    assert.strictEqual(read.themes[0].preview, null);
+  });
+
+  it("round-trips the bundled snapshot catalog", () => {
+    // The published catalog is refreshed into this snapshot before a release,
+    // so its version and entries change; it is still real published data.
+    const raw = fs.readFileSync(path.join(__dirname, "..", "src", catalog.CATALOG_SNAPSHOT_FILENAME), "utf8");
+    const parsed = catalog.parseCatalogText(raw);
+    assert.strictEqual(parsed.ok, true, JSON.stringify(parsed.errors));
+    assert.strictEqual(catalog.writeCatalogCache({ userDataDir: tmp, catalog: parsed.document }), true);
+
+    const read = catalog.readCatalogCache({ userDataDir: tmp });
+    assert.notStrictEqual(read, null);
+    assert.strictEqual(read.catalogVersion, parsed.catalog.catalogVersion);
+    assert.deepStrictEqual(read.themes, parsed.catalog.themes);
+  });
+
+  it("refuses to cache a normalized catalog so no unreadable file is written", () => {
+    const sparse = validEntry();
+    delete sparse.showcase;
+    const parsed = catalog.parseCatalogText(JSON.stringify(validCatalog({ themes: [sparse] })));
+    assert.strictEqual(parsed.ok, true);
+    assert.strictEqual(parsed.catalog.themes[0].showcase, null);
+
+    assert.strictEqual(catalog.writeCatalogCache({ userDataDir: tmp, catalog: parsed.catalog }), false);
+    assert.strictEqual(fs.existsSync(catalog.catalogCachePath(tmp)), false);
     assert.strictEqual(catalog.readCatalogCache({ userDataDir: tmp }), null);
   });
 
