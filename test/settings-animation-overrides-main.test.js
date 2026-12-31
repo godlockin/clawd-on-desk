@@ -148,7 +148,8 @@ function createRuntimeHarness(overrides = {}) {
     fs,
     path,
     themeLoader: {
-      _resolveAssetPath: (_theme, filename) => path.join(assetsDir, path.basename(filename)),
+      _resolveAssetPath: overrides.resolveAssetPath
+        || ((_theme, filename) => path.join(assetsDir, path.basename(filename))),
       getAssetPath: (filename) => path.join(assetsDir, path.basename(filename)),
       getThemeMetadata: (themeId) => ({ name: `Theme ${themeId}` }),
     },
@@ -252,6 +253,18 @@ test("mini animation cards include optional peek states only when the theme decl
       ["mini-idle", "mini-peek", "mini-peek-hold", "mini-sleep", "mini-sleep-peek"]);
   } finally {
     withOptional.cleanup();
+  }
+});
+
+test("execution animation card exists only for themes that author the state", () => {
+  for (const own of [false, true]) {
+    const theme = makeTheme("/tmp");
+    if (own) theme.states.executing = ["working.svg"];
+    const h = createRuntimeHarness({ activeTheme: theme });
+    try {
+      const cards = h.runtime.buildAnimationOverrideSections().flatMap(section => section.cards);
+      assert.equal(cards.some(card => card.stateKey === "executing"), own);
+    } finally { h.cleanup(); }
   }
 });
 
@@ -532,6 +545,26 @@ test("animation override cards expose theme-default wide hitbox state separately
   } finally {
     harness.cleanup();
   }
+});
+
+test("an external SVG without a sanitized copy is not offered or previewed from its source", () => {
+  const missing = path.join(os.tmpdir(), "clawd-no-sanitized-copy.svg");
+  const listNames = (builtin) => {
+    const harness = createRuntimeHarness({
+      activeThemeFactory: (root) => makeTheme(root, { _builtin: builtin, rendering: { svgChannel: "object" } }),
+      resolveAssetPath: (theme, filename) => (filename === "scripted.svg"
+        ? missing
+        : path.join(theme._themeDir, "assets", filename)),
+    });
+    try {
+      return harness.runtime.listAnimationOverrideAssets().map((asset) => asset.name);
+    } finally {
+      harness.cleanup();
+    }
+  };
+
+  assert.deepStrictEqual(listNames(false), ["idle.svg", "sleep.svg"]);
+  assert.deepStrictEqual(listNames(true), ["idle.svg", "scripted.svg", "sleep.svg"]);
 });
 
 test("animation override cards expose theme-default transition state separately from effective timing", () => {

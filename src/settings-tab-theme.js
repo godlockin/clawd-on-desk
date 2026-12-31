@@ -166,6 +166,8 @@
     for (const key of [
       "officialTheme",
       "managedOfficialTheme",
+      "officialThemeCategory",
+      "officialThemeAuthor",
       "officialThemeState",
       "officialThemeVersion",
       "officialThemeInstalledVersion",
@@ -185,7 +187,8 @@
     const officialIds = new Set(officialThemes.map((theme) => theme && theme.id).filter(Boolean));
     const groups = {
       builtin: [],
-      official: officialThemes,
+      official: officialThemes.filter((theme) => theme.officialThemeCategory !== "community"),
+      community: officialThemes.filter((theme) => theme.officialThemeCategory === "community"),
       importedCodexPets: [],
       user: [],
     };
@@ -207,6 +210,7 @@
     return [
       { id: "builtin", title: t("themeGroupBuiltIn"), themes: groups.builtin },
       { id: "official", title: t("themeGroupOfficialThemes"), themes: groups.official },
+      { id: "community", title: t("themeGroupCommunityThemes"), themes: groups.community },
       { id: "imported-codex-pets", title: t("themeGroupImportedCodexPets"), themes: groups.importedCodexPets },
       { id: "user", title: t("themeGroupUserThemes"), themes: groups.user },
     ].filter((section) => section.themes.length > 0
@@ -404,8 +408,10 @@
     const caps = theme && theme.capabilities;
     return !!(caps && (
       caps.petTint === true
+      || caps.outfits?.length > 0
       || caps.accessories === true
       || caps.mouthAccessories === true
+      || caps.darkAppearance === true
     ));
   }
 
@@ -496,7 +502,9 @@
   function renderThemeDetail(parent, theme) {
     mountedCustomizationControls = {
       themeId: theme.id,
+      themeAppearance: null,
       petTint: null,
+      petOutfit: null,
       petAccessory: null,
       petMouthAccessory: null,
       holidayAccessoryEnabled: null,
@@ -541,9 +549,18 @@
     title.textContent = t("themeAppearanceTitle");
     section.appendChild(title);
     const caps = theme.capabilities || {};
+    if (caps.darkAppearance === true) section.appendChild(buildThemeAppearanceRow(theme));
     if (caps.petTint === true) section.appendChild(buildThemeTintRow(theme));
     if (caps.accessories === true) section.appendChild(buildThemeAccessoryRow(theme));
-    if (caps.mouthAccessories === true) section.appendChild(buildThemeMouthAccessoryRow(theme));
+    if (caps.mouthAccessories === true) {
+      section.appendChild(buildWearableRow(theme, "petMouthAccessory", getMouthAccessoryOptions(),
+        "rowPetMouthAccessory", "themePetMouthAccessoryDesc", "pet-mouth-accessory-select"));
+    }
+    if (caps.outfits?.length) {
+      section.appendChild(buildWearableRow(theme, "petOutfit", [
+        { id: "none", labelKey: "accessoryNone" }, ...caps.outfits,
+      ], "rowPetOutfit", "themePetOutfitDesc", "pet-outfit-select"));
+    }
     if (caps.accessories === true) section.appendChild(buildHolidayAccessoryRow(theme));
     parent.appendChild(section);
   }
@@ -600,12 +617,90 @@
       : [];
   }
 
-  function getThemeMouthAccessoryId(themeId, options) {
-    const selections = state.snapshot && state.snapshot.petMouthAccessory;
+  function getWearableId(themeId, key, options) {
+    const selections = state.snapshot && state.snapshot[key];
     const value = selections && typeof selections === "object" && !Array.isArray(selections)
       ? selections[themeId]
       : null;
     return options.some((entry) => entry.id === value) ? value : "none";
+  }
+
+  // "system" is the UI-only value for "no entry in themeAppearance". A missing
+  // key is the default (follow the system), so there is no reason to persist a
+  // literal "system" value in the map.
+  function getThemeAppearanceValue(themeId) {
+    const selections = state.snapshot && state.snapshot.themeAppearance;
+    const value = selections && typeof selections === "object" && !Array.isArray(selections)
+      ? selections[themeId]
+      : null;
+    return value === "light" || value === "dark" ? value : "system";
+  }
+
+  function buildThemeAppearanceRow(theme) {
+    const row = document.createElement("div");
+    row.className = "row theme-customization-row";
+
+    const text = document.createElement("div");
+    text.className = "row-text";
+    const label = document.createElement("span");
+    label.className = "row-label";
+    label.textContent = t("rowThemeAppearance");
+    const desc = document.createElement("span");
+    desc.className = "row-desc";
+    desc.textContent = t("themeAppearanceDesc");
+    text.appendChild(label);
+    text.appendChild(desc);
+
+    const control = document.createElement("div");
+    control.className = "row-control";
+    const picker = helpers.buildSettingsSelect({
+      value: getThemeAppearanceValue(theme.id),
+      options: [
+        { value: "system", label: t("themeAppearanceFollowSystem") },
+        { value: "light", label: t("themeAppearanceLight") },
+        { value: "dark", label: t("themeAppearanceDark") },
+      ],
+      ariaLabel: t("rowThemeAppearance"),
+      className: "theme-appearance-select",
+      viewportPlacement: "down",
+      onChange(next) {
+        const committed = getThemeAppearanceValue(theme.id);
+        if (next === committed) return true;
+        const current = state.snapshot && state.snapshot.themeAppearance;
+        const nextMap = current && typeof current === "object" && !Array.isArray(current)
+          ? { ...current }
+          : {};
+        if (next === "system") delete nextMap[theme.id];
+        else nextMap[theme.id] = next;
+        return Promise.resolve(window.settingsAPI.update("themeAppearance", nextMap))
+          .then((result) => {
+            if (result && result.status === "ok") return true;
+            const message = (result && result.message) || "unknown error";
+            ops.showToast(t("toastSaveFailed") + message, { error: true });
+            return false;
+          })
+          .catch((err) => {
+            const message = (err && err.message) || "unknown error";
+            ops.showToast(t("toastSaveFailed") + message, { error: true });
+            return false;
+          });
+      },
+    });
+
+    function syncFromSnapshot() {
+      picker.setValue(getThemeAppearanceValue(theme.id));
+      picker.setPending(false);
+    }
+
+    if (mountedCustomizationControls && mountedCustomizationControls.themeId === theme.id) {
+      mountedCustomizationControls.themeAppearance = syncFromSnapshot;
+    }
+
+    control.appendChild(picker.element);
+    row.appendChild(text);
+    row.appendChild(control);
+    syncFromSnapshot();
+    return row;
   }
 
   function buildThemeTintRow(theme) {
@@ -663,7 +758,9 @@
     function syncFromSnapshot() {
       picker.setValue(getThemeTintId(theme.id, options));
       picker.setPending(false);
-      picker.setDisabled(options.length === 0);
+      const dressed = getWearableId(theme.id, "petOutfit", theme.capabilities.outfits || []) !== "none";
+      desc.textContent = t(dressed ? "themePetColorDressed" : "themePetColorDesc");
+      picker.setDisabled(dressed || options.length === 0);
     }
 
     if (mountedCustomizationControls && mountedCustomizationControls.themeId === theme.id) {
@@ -746,7 +843,7 @@
     return row;
   }
 
-  function buildThemeMouthAccessoryRow(theme) {
+  function buildWearableRow(theme, key, options, labelKey, descKey, className) {
     const row = document.createElement("div");
     row.className = "row theme-customization-row";
 
@@ -754,35 +851,34 @@
     text.className = "row-text";
     const label = document.createElement("span");
     label.className = "row-label";
-    label.textContent = t("rowPetMouthAccessory");
+    label.textContent = t(labelKey);
     const desc = document.createElement("span");
     desc.className = "row-desc";
-    desc.textContent = t("themePetMouthAccessoryDesc");
+    desc.textContent = t(descKey);
     text.appendChild(label);
     text.appendChild(desc);
 
     const control = document.createElement("div");
     control.className = "row-control";
-    const options = getMouthAccessoryOptions();
     const pickerOptions = options.length > 0
       ? options.map((entry) => ({ value: entry.id, label: t(entry.labelKey) }))
       : [{ value: "none", label: t("accessoryNone") }];
     const picker = helpers.buildSettingsSelect({
-      value: getThemeMouthAccessoryId(theme.id, options),
+      value: getWearableId(theme.id, key, options),
       options: pickerOptions,
-      ariaLabel: t("rowPetMouthAccessory"),
-      className: "pet-mouth-accessory-select",
+      ariaLabel: t(labelKey),
+      className,
       disabled: options.length === 0,
       onChange(next) {
-        const committed = getThemeMouthAccessoryId(theme.id, options);
+        const committed = getWearableId(theme.id, key, options);
         if (next === committed) return true;
-        const current = state.snapshot && state.snapshot.petMouthAccessory;
+        const current = state.snapshot && state.snapshot[key];
         const nextMap = current && typeof current === "object" && !Array.isArray(current)
           ? { ...current }
           : {};
         if (next === "none") delete nextMap[theme.id];
         else nextMap[theme.id] = next;
-        return Promise.resolve(window.settingsAPI.update("petMouthAccessory", nextMap))
+        return Promise.resolve(window.settingsAPI.update(key, nextMap))
           .then((result) => {
             if (result && result.status === "ok") return true;
             const message = (result && result.message) || "unknown error";
@@ -798,13 +894,13 @@
     });
 
     function syncFromSnapshot() {
-      picker.setValue(getThemeMouthAccessoryId(theme.id, options));
+      picker.setValue(getWearableId(theme.id, key, options));
       picker.setPending(false);
       picker.setDisabled(options.length === 0);
     }
 
     if (mountedCustomizationControls && mountedCustomizationControls.themeId === theme.id) {
-      mountedCustomizationControls.petMouthAccessory = syncFromSnapshot;
+      mountedCustomizationControls[key] = syncFromSnapshot;
     }
 
     control.appendChild(picker.element);
@@ -907,13 +1003,16 @@
 
     const keys = Object.keys(changes);
     const customizationKeys = new Set([
+      "themeAppearance",
       "petTint",
+      "petOutfit",
       "petAccessory",
       "petMouthAccessory",
       "holidayAccessoryEnabled",
     ]);
     if (keys.length === 0 || !keys.every((key) => customizationKeys.has(key))) return false;
 
+    if (keys.includes("petOutfit") && !keys.includes("petTint")) keys.push("petTint");
     for (const key of keys) {
       const syncControl = mountedCustomizationControls[key];
       if (typeof syncControl === "function") syncControl();
@@ -1452,18 +1551,49 @@
     if (theme.officialTheme) {
       const badge = document.createElement("span");
       badge.className = "theme-card-badge accent";
-      badge.textContent = t("themeBadgeOfficial");
+      badge.textContent = t(theme.officialThemeCategory === "community" ? "themeBadgeCommunity" : "themeBadgeOfficial");
       name.appendChild(badge);
     }
     card.appendChild(name);
 
     if (theme.officialTheme) {
+      if (theme.officialThemeAuthor) {
+        const author = document.createElement("div");
+        author.className = "theme-card-author";
+        author.textContent = t("themeAuthor")(theme.officialThemeAuthor);
+        author.title = author.textContent;
+        card.appendChild(author);
+      }
       const descriptionText = localizeField(theme.officialThemeDescription || theme.description);
       if (descriptionText) {
         const description = document.createElement("div");
         description.className = "theme-card-description";
         description.textContent = descriptionText;
         card.appendChild(description);
+      }
+      const licenseText = localizeField(theme.officialThemeLicenseNotice);
+      if (licenseText) {
+        const licenseUrl = typeof theme.officialThemeLicenseUrl === "string" && theme.officialThemeLicenseUrl
+          ? theme.officialThemeLicenseUrl
+          : null;
+        const license = document.createElement(licenseUrl ? "button" : "div");
+        license.className = "theme-card-license";
+        const licenseTextEl = document.createElement("span");
+        licenseTextEl.className = "theme-card-license-text";
+        licenseTextEl.textContent = licenseText;
+        license.appendChild(licenseTextEl);
+        license.title = licenseText;
+        if (licenseUrl) {
+          license.type = "button";
+          license.setAttribute("aria-label", `${t("themeLicenseNotice")}: ${licenseText}`);
+          license.setAttribute("data-settings-focus-key", `official-license:${theme.id}`);
+          license.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            helpers.openExternalSafe(licenseUrl);
+          });
+          license.addEventListener("keydown", stopThemeCardButtonKeydown);
+        }
+        card.appendChild(license);
       }
     }
 
