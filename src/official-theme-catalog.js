@@ -1,5 +1,7 @@
 "use strict";
 
+const { themeAttribution } = require("./theme-attribution");
+
 // ── Official theme catalog ──
 //
 // The catalog is a small, strictly validated remote document that lists the
@@ -203,6 +205,7 @@ function validateRedirectUrl(rawUrl) {
 function validateCatalogEntry(entry) {
   const errors = [];
   if (!isPlainObject(entry)) return { errors: ["theme entry must be an object"] };
+  try { themeAttribution(entry); } catch (error) { errors.push(error.message); }
   const { id, version } = entry;
   if (typeof id !== "string" || !ID_PATTERN.test(id)) {
     errors.push(`theme id must match ${ID_PATTERN}, got ${JSON.stringify(id)}`);
@@ -297,6 +300,8 @@ function normalizeCatalogEntry(entry) {
   return {
     id: entry.id,
     version: entry.version,
+    category: themeAttribution(entry).category,
+    ...(entry.author === undefined ? {} : { author: entry.author }),
     name: normalizeLocalizedText(entry.name, entry.id),
     description: normalizeLocalizedText(entry.description, ""),
     minAppVersion: typeof entry.minAppVersion === "string" ? entry.minAppVersion : "0.0.0",
@@ -370,7 +375,9 @@ function parseCatalogText(text) {
   } catch (err) {
     return { ok: false, errors: [`catalog is not valid JSON: ${err && err.message}`] };
   }
-  return validateCatalogDocument(doc);
+  const result = validateCatalogDocument(doc);
+  if (result.ok) result.document = doc;
+  return result;
 }
 
 // A catalog can legitimately restate the same version, but it may never move
@@ -588,8 +595,18 @@ function readCatalogCache({ fs = defaultFs, path = defaultPath, userDataDir } = 
   };
 }
 
+// `catalog` is the published catalog document ({ catalogVersion, themes } with
+// the raw entries), not the normalized catalog: readCatalogCache re-runs the
+// same strict validateCatalogDocument as the network and snapshot paths, and
+// normalized placeholders such as `showcase: null` fail that check.
 function writeCatalogCache({ fs = defaultFs, path = defaultPath, userDataDir, catalog, now }) {
-  if (!userDataDir) return false;
+  if (!userDataDir || !isPlainObject(catalog)) return false;
+  const check = validateCatalogDocument({
+    schemaVersion: SCHEMA_VERSION,
+    catalogVersion: catalog.catalogVersion,
+    themes: catalog.themes,
+  });
+  if (!check.ok) return false;
   const dir = catalogCacheDir(userDataDir, path);
   const target = catalogCachePath(userDataDir, path);
   const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
