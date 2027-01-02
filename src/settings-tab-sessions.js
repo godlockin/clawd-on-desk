@@ -6,10 +6,14 @@
 (function initSettingsTabSessions(root) {
   const SESSIONS_IN_PLACE_KEYS = new Set([
     "sessionHudEnabled",
+    "sessionStatusBadgeEnabled",
     "sessionHudShowStateLabels",
+    "sessionHudStateLabelStyle",
     "sessionHudShowElapsed",
     "sessionHudShowContextUsage",
     "sessionHudCleanupDetached",
+    "sessionHudHideCompletedCodexEphemeral",
+    "sessionHudHideActiveCodexEphemeral",
     "sessionHudShowQuota",
     "quotaRingDisplayMode",
     "quotaMergeSources",
@@ -38,6 +42,8 @@
     "sessionHudShowElapsed",
     "sessionHudShowContextUsage",
     "sessionHudCleanupDetached",
+    "sessionHudHideCompletedCodexEphemeral",
+    "sessionHudHideActiveCodexEphemeral",
   ];
 
   let state = null;
@@ -78,6 +84,8 @@
     return row;
   }
 
+  let quotaProvidersBlock = null;
+
   function buildQuotaRingGroup() {
     const enabledRow = helpers.buildSwitchRow({
       key: "sessionHudShowQuota",
@@ -91,6 +99,7 @@
     });
     const displayModeRow = buildQuotaRingDisplayModeRow();
     const providersBlock = buildQuotaRingProvidersBlock();
+    quotaProvidersBlock = providersBlock;
     // "Merge across machines" only matters with more than one reporting source
     // (WSL / SSH remotes). Hidden by default so single-machine users never see
     // a confusing no-op switch; revealed once multiple sources are confirmed.
@@ -143,25 +152,16 @@
         })
         .catch(() => {});
     }
-    providersBlock.load(null);
+    providersBlock.load();
     return rows;
   }
 
-  // Per-provider visibility for the pet-side cluster. This is display-only —
-  // collection stays on each provider's Agents card and the Dashboard keeps
-  // showing everything — because the cluster caps at four coins and the
-  // renderer simply takes the first four in provider order, so without this the
-  // user has no say over WHICH four survive. With remotes the count is sources
-  // × providers, which is where it stops being theoretical.
-  //
-  // The list is built from providers that actually report, so a fresh install
-  // sees nothing here rather than four checkboxes for things it never
-  // connected — the same rule that hides "merge across machines" on one machine.
+  // Selection is per provider, while the budget counts coins from all sources.
+  // The list includes connected providers beyond the cap so users can swap them.
   function buildQuotaRingProvidersBlock() {
     const element = document.createElement("div");
     element.className = "quota-ring-providers";
     element.style.display = "none";
-
     const head = document.createElement("div");
     head.className = "row quota-ring-providers-head";
     const headText = document.createElement("div");
@@ -174,11 +174,55 @@
     headDesc.textContent = t("rowQuotaRingProvidersDesc");
     headText.append(headLabel, headDesc);
     head.appendChild(headText);
-    element.appendChild(head);
+    const limit = document.createElement("div");
+    limit.className = "row row-sub row-desc quota-ring-providers-limit";
+    limit.textContent = t("quotaRingProvidersLimit");
+    element.append(head, limit);
 
-    function hiddenList() {
-      const raw = state.snapshot && state.snapshot.quotaRingHiddenProviders;
-      return Array.isArray(raw) ? raw.filter((key) => typeof key === "string" && key) : [];
+    let providers = [];
+    let selectedProviders = state.snapshot && state.snapshot.quotaRingShownProviders;
+    let pendingChange = null;
+    let queryGeneration = 0;
+    const controls = new Map();
+
+    function isProviderChecked(provider) {
+      return provider.shown || (provider.selected && provider.coinCount === 0);
+    }
+
+    function syncControls() {
+      const visibleCount = providers.reduce((sum, provider) => sum + provider.shownCoinCount, 0);
+      const selectedCount = Array.isArray(selectedProviders)
+        ? selectedProviders.length
+        : providers.filter((provider) => provider.selected).length;
+      let hasBlockedProvider = false;
+      for (const provider of providers) {
+        const control = controls.get(provider.key);
+        if (!control) continue;
+        const blocked = !isProviderChecked(provider)
+          && (selectedCount >= 3 || visibleCount + provider.coinCount > 3);
+        if (blocked) hasBlockedProvider = true;
+        const checked = pendingChange && pendingChange.key === provider.key
+          ? pendingChange.shown : isProviderChecked(provider);
+        control.setState({
+          checked,
+          pending: !!pendingChange,
+          disabled: !!pendingChange || blocked,
+        });
+      }
+      limit.style.display = hasBlockedProvider ? "" : "none";
+    }
+
+    function applyCommittedSelection(selected) {
+      selectedProviders = selected;
+      let remaining = 3;
+      // Use the latest source counts even if a push arrived during the save.
+      // An absent selected provider keeps its choice slot, without a coin.
+      providers = providers.map((provider) => {
+        const isSelected = selected.includes(provider.key);
+        const count = isSelected ? Math.min(remaining, provider.coinCount) : 0;
+        remaining -= count;
+        return { ...provider, selected: isSelected, shown: count > 0, shownCoinCount: count };
+      });
     }
 
     function buildProviderRow(provider) {
@@ -189,74 +233,96 @@
       text.className = "row-text";
       const label = document.createElement("span");
       label.className = "row-label";
-      // Brand name, deliberately not translated — it identifies the provider.
+      // Brand names identify the provider and deliberately stay untranslated.
       label.textContent = provider.label || provider.key;
       text.appendChild(label);
+      if (provider.coinCount === 0) {
+        const noData = document.createElement("span");
+        noData.className = "row-desc quota-ring-provider-no-data";
+        noData.textContent = t("quotaRingProviderNoData");
+        text.appendChild(noData);
+      }
       const control = document.createElement("div");
       control.className = "row-control";
-      // ON means "shown", so the switch reads the way the label does. The pref
-      // stores the inverse (what is HIDDEN) — see prefs.js for why.
       const switchControl = helpers.buildSwitch({
-        checked: !hiddenList().includes(provider.key),
+        checked: isProviderChecked(provider),
         ariaLabel: provider.label || provider.key,
       });
+      controls.set(provider.key, switchControl);
       control.appendChild(switchControl.element);
       row.append(text, control);
-
-      switchControl.setOnToggle(({ nextChecked: next }) => {
-        // Optimistic: the broadcast that confirms this rebuilds the tab, and
-        // leaving the switch stale until then reads as an ignored click.
-        switchControl.setState({ checked: next, pending: true });
-        const hidden = hiddenList().filter((key) => key !== provider.key);
-        if (!next) hidden.push(provider.key);
+      switchControl.setOnToggle(({ nextChecked: shown }) => {
+        const currentShownProviders = providers
+          .filter((entry) => entry.shown)
+          .map((entry) => entry.key);
+        const currentSelection = Array.isArray(selectedProviders)
+          ? selectedProviders : currentShownProviders;
+        const selected = currentSelection.filter((key) => key !== provider.key);
+        if (shown) selected.push(provider.key);
+        pendingChange = { key: provider.key, shown };
+        syncControls();
         return Promise.resolve()
-          .then(() => window.settingsAPI.update("quotaRingHiddenProviders", hidden))
+          .then(() => window.settingsAPI.command("setQuotaRingProviderShown", {
+            key: provider.key,
+            shown,
+            currentShownProviders,
+          }))
           .then((result) => {
             if (!result || result.status !== "ok" || result.noop) {
-              switchControl.setState({ checked: !hiddenList().includes(provider.key) });
               if (result && result.noop) return;
               ops.showToast(t("toastSaveFailed") + ((result && result.message) || "unknown error"), { error: true });
+              return;
             }
+            // A push must not suppress the successful command's selection.
+            applyCommittedSelection(selected);
           })
-          .catch((err) => {
-            switchControl.setState({ checked: !hiddenList().includes(provider.key) });
-            ops.showToast(t("toastSaveFailed") + (err && err.message), { error: true });
-          })
+          .catch((err) => ops.showToast(t("toastSaveFailed") + (err && err.message), { error: true }))
           .finally(() => {
-            // A rejected/no-op save has no snapshot broadcast to rebuild this row.
-            switchControl.setState({ pending: false });
+            pendingChange = null;
+            syncControls();
           });
       });
       return row;
     }
 
-    function load(group) {
+    function applyProviders(list) {
+      // Every notification supersedes the initial query, including an empty or
+      // identical list. This query fence never controls save completion.
+      queryGeneration += 1;
+      const next = Array.isArray(list)
+        ? list.filter((provider) => provider && typeof provider.key === "string") : [];
+      if (JSON.stringify(next) === JSON.stringify(providers)) return;
+      providers = next;
+      controls.clear();
+      element.innerHTML = "";
+      element.append(head, limit);
+      // One entry offers no alternatives; count absent selected entries too,
+      // so multiple stored choices remain reachable when their data disappears.
+      element.style.display = providers.length > 1 ? "" : "none";
+      if (providers.length > 1) {
+        for (const provider of providers) element.appendChild(buildProviderRow(provider));
+        syncControls();
+      }
+    }
+
+    function load() {
       const api = window.settingsAPI;
       if (!api || typeof api.getQuotaRingProviders !== "function") return;
+      const startedAt = queryGeneration;
       Promise.resolve(api.getQuotaRingProviders())
-        .then((providers) => {
-          const list = Array.isArray(providers) ? providers : [];
-          // One connected provider cannot crowd anything out, so the control
-          // would be a no-op switch — the same reason merge stays hidden.
-          if (list.length <= 1) return;
-          const reveal = () => {
-            for (const provider of list) {
-              if (!provider || typeof provider.key !== "string") continue;
-              element.appendChild(buildProviderRow(provider));
-            }
-            element.style.display = "";
-            return element;
-          };
-          if (group && typeof group.mutateCollapsibleBody === "function") {
-            group.mutateCollapsibleBody(reveal);
-          } else {
-            reveal();
-          }
+        .then((list) => {
+          // A live notification can overtake the initial query.
+          if (queryGeneration === startedAt) applyProviders(list);
         })
         .catch(() => {});
     }
+    return { element, load, applyProviders };
+  }
 
-    return { element, load };
+  function applyQuotaRingProviders(providers) {
+    if (quotaProvidersBlock && document.body.contains(quotaProvidersBlock.element)) {
+      quotaProvidersBlock.applyProviders(providers);
+    }
   }
 
   function buildQuotaRingDisplayModeRow() {
@@ -476,8 +542,42 @@
     return list;
   }
 
-  // Returns the row array directly so the Session HUD section can lay them out
-  // as ordinary rows; the name is kept for the original call site.
+  function hudLabelStyleDisabled() {
+    return !state.snapshot?.sessionHudEnabled || state.snapshot.sessionHudShowStateLabels === false;
+  }
+
+  function buildHudLabelStyleRow() {
+    const row = helpers.buildSettingRow({
+      labelKey: "rowSessionHudStateLabelStyle",
+      descriptionKey: "rowSessionHudStateLabelStyleDesc",
+    });
+    const picker = helpers.buildSettingsSelect({
+      className: "session-hud-label-style",
+      focusKey: "sessionHudStateLabelStyle",
+      ariaLabel: t("rowSessionHudStateLabelStyle"),
+      value: state.snapshot?.sessionHudStateLabelStyle || "classic",
+      disabled: hudLabelStyleDisabled(),
+      options: [
+        { value: "classic", label: t("sessionHudStyleClassic") },
+        { value: "text", label: t("sessionHudStyleText") },
+        { value: "dot-text", label: t("sessionHudStyleDotText") },
+      ],
+      async onChange(next) {
+        try {
+          const result = await window.settingsAPI.update("sessionHudStateLabelStyle", next);
+          if (result && result.status === "ok") return true;
+          throw new Error(result?.message || "unknown error");
+        } catch (err) {
+          ops.showToast(t("toastSaveFailed") + err.message, { error: true });
+          return false;
+        }
+      },
+    });
+    state.mountedControls.sessionHudStateLabelStyle = picker;
+    row.controlElement.appendChild(picker.element);
+    return row.element;
+  }
+
   function buildSessionHudOptionsList(sessionHudControlsEnabled) {
     return [
       helpers.buildSwitchRow({
@@ -485,11 +585,17 @@
         labelKey: "rowSessionHudMaster",
       }),
       helpers.buildSwitchRow({
+        key: "sessionStatusBadgeEnabled",
+        labelKey: "rowSessionStatusBadge",
+        descKey: "rowSessionStatusBadgeDesc",
+      }),
+      helpers.buildSwitchRow({
         key: "sessionHudShowStateLabels",
         labelKey: "rowSessionHudStateLabels",
         descKey: "rowSessionHudStateLabelsDesc",
         disabled: !sessionHudControlsEnabled,
       }),
+      buildHudLabelStyleRow(),
       helpers.buildSwitchRow({
         key: "sessionHudShowElapsed",
         labelKey: "rowSessionHudElapsed",
@@ -506,6 +612,18 @@
         key: "sessionHudCleanupDetached",
         labelKey: "rowSessionHudCleanupDetached",
         descKey: "rowSessionHudCleanupDetachedDesc",
+        disabled: !sessionHudControlsEnabled,
+      }),
+      helpers.buildSwitchRow({
+        key: "sessionHudHideCompletedCodexEphemeral",
+        labelKey: "rowSessionHudHideCompletedCodexEphemeral",
+        descKey: "rowSessionHudHideCompletedCodexEphemeralDesc",
+        disabled: !sessionHudControlsEnabled,
+      }),
+      helpers.buildSwitchRow({
+        key: "sessionHudHideActiveCodexEphemeral",
+        labelKey: "rowSessionHudHideActiveCodexEphemeral",
+        descKey: "rowSessionHudHideActiveCodexEphemeralDesc",
         disabled: !sessionHudControlsEnabled,
       }),
     ];
@@ -651,6 +769,10 @@
     const keys = changes ? Object.keys(changes) : [];
     if (keys.length === 0) return false;
     if (!keys.every((key) => SESSIONS_IN_PLACE_KEYS.has(key))) return false;
+    const styleChanged = keys.includes("sessionHudStateLabelStyle");
+    const labelsChanged = keys.includes("sessionHudEnabled") || keys.includes("sessionHudShowStateLabels");
+    const stylePicker = state.mountedControls.sessionHudStateLabelStyle;
+    if ((styleChanged || labelsChanged) && (!stylePicker || !document.body.contains(stylePicker.element))) return false;
     if (keys.includes("sessionHudEnabled")
       && !SESSION_HUD_CHILD_SWITCH_KEYS.every((key) => getMountedGeneralSwitch(key))) {
       return false;
@@ -671,6 +793,7 @@
       }
     }
     for (const key of keys) {
+      if (key === "sessionHudStateLabelStyle") continue;
       if (key === "quotaRingDisplayMode") continue;
       if (key === "quotaAlertThresholds") continue;
       if (SESSION_CLEANUP_NUMBER_KEYS.has(key)) continue;
@@ -678,6 +801,7 @@
       if (!meta || !document.body.contains(meta.element)) return false;
     }
     for (const key of keys) {
+      if (key === "sessionHudStateLabelStyle") continue;
       if (key === "quotaAlertThresholds") continue;
       if (key === "quotaRingDisplayMode") {
         state.mountedControls.quotaRingDisplayMode.setValue(
@@ -697,6 +821,8 @@
       });
     }
     if (keys.includes("sessionHudEnabled") && !syncSessionHudChildSwitchesDisabled()) return false;
+    if (styleChanged) stylePicker.setValue(state.snapshot.sessionHudStateLabelStyle || "classic");
+    if (labelsChanged) stylePicker.setDisabled(hudLabelStyleDisabled());
     if (keys.includes("quotaAlertThresholds") || keys.includes("quotaAlertsEnabled")) {
       state.mountedControls.quotaAlertThresholds.syncFromSnapshot();
       if (typeof state.mountedControls.quotaAlertThresholds.syncVisibility === "function") {
@@ -715,6 +841,7 @@
     core.tabs.sessions = {
       render,
       patchInPlace,
+      applyQuotaRingProviders,
     };
   }
 

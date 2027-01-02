@@ -63,10 +63,10 @@ function createFloatingWindowRuntime(options = {}) {
     syncUpdateBubbleVisibility(false);
   }
 
-  function hideFloatingSurfacesForPet() {
+  function hideFloatingSurfacesForPet(options = {}) {
     if (typeof hidePermissionSurfacesForPet === "function") {
-      hidePermissionSurfacesForPet();
-    } else {
+      hidePermissionSurfacesForPet(options);
+    } else if (!options.keepPending) {
       for (const perm of getPendingList(getPendingPermissions)) {
         const bubble = perm && perm.bubble;
         if (isLiveWindow(bubble) && typeof bubble.hide === "function") {
@@ -74,12 +74,20 @@ function createFloatingWindowRuntime(options = {}) {
         }
       }
     }
-    suspendUpdateBubbleForPet();
+    if (options.keepPending) {
+      // An update positioned while permission bubbles were hidden may overlap them on restore.
+      repositionUpdateBubble();
+      syncUpdateBubbleVisibility();
+    } else {
+      suspendUpdateBubbleForPet();
+    }
   }
 
-  function setFullscreenSuppressedForPet(suppressed) {
+  function setFullscreenSuppressedForPet(suppressed, { includePermissionSurfaces = true } = {}) {
     const target = suppressed === true;
-    setPermissionSurfacesFullscreenSuppressed(target);
+    // #1275: lowering the Mac pet must not hide approvals in a fullscreen
+    // terminal. Always clear suppression on exit, even if the pref changed.
+    if (!target || includePermissionSurfaces) setPermissionSurfacesFullscreenSuppressed(target);
     if (target) suspendUpdateBubbleForFullscreen();
     else resumeUpdateBubbleFromFullscreen();
   }

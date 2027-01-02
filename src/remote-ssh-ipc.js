@@ -15,8 +15,10 @@
 
 const childProcess = require("child_process");
 const crypto = require("crypto");
+const { probeRemotePlatform, windowsFailureHint } = require("./remote-ssh-platform");
 const {
   deploy,
+  verifyLocalHookFiles,
   startCodexMonitor,
   stopCodexMonitor,
   uninstallRemoteIntegrations,
@@ -25,6 +27,7 @@ const {
 } = require("./remote-ssh-deploy");
 const {
   buildSshArgs,
+  shouldSuggestGatewayMode,
   checkSecureConnectReadiness,
   tunnelTargetKey,
 } = require("./remote-ssh-runtime");
@@ -32,6 +35,7 @@ const {
   localTargetFingerprint,
   redactTransportDiagnostic,
 } = require("./remote-ssh-transport");
+const { hasPersistedRemoteAuthority } = require("./remote-ssh-identity");
 const {
   deployTargetDrift,
   deployTargetFingerprint,
@@ -91,11 +95,28 @@ function registerRemoteSshIpc(options = {}) {
     : () => null;
   // Test-only injection points. Production main.js never overrides these.
   const deployFn = options.deployFn || deploy;
+  const probeRemotePlatformFn = options.probeRemotePlatformFn || probeRemotePlatform;
   const startCodexMonitorFn = options.startCodexMonitorFn || startCodexMonitor;
   const stopCodexMonitorFn = options.stopCodexMonitorFn || stopCodexMonitor;
   const uninstallRemoteIntegrationsFn = options.uninstallRemoteIntegrationsFn || uninstallRemoteIntegrations;
   const finalizeRetiredRemoteLayoutFn = options.finalizeRetiredRemoteLayoutFn || finalizeRetiredRemoteLayout;
   const bootstrapIsolatedRuntimeFn = options.bootstrapIsolatedRuntimeFn || bootstrapIsolatedRuntime;
+
+  async function enableDeployedAgent(agentId, label, transportContext) {
+    let result;
+    try {
+      result = await settingsController.applyCommand("setAgentFlag", { agentId, flag: "enabled", value: true });
+    } catch (err) {
+      result = { status: "error", message: (err && err.message) || "setAgentFlag threw" };
+    }
+    // A failed local toggle is nonfatal; losing transport ownership still
+    // aborts the operation before any following agent or profile refresh.
+    if (transportContext) transportContext.assertActive();
+    if (!result || result.status !== "ok") {
+      log("remote-ssh: " + label + " deployed remotely but could not be enabled locally:",
+        (result && result.message) || "setAgentFlag returned non-ok");
+    }
+  }
 
   const disposers = [];
   const runtimeModeSwitches = new Set();
@@ -326,7 +347,12 @@ function registerRemoteSshIpc(options = {}) {
         deployTargetFingerprint(requestedProfile),
         deployTargetFingerprint(latest),
       );
-      const shouldResume = policy && policy.resume === "if-desired"
+      const platformBlocked = result && (result.reason === "windows_node_missing"
+        || result.reason === "windows_node_changed"
+        || result.reason === "windows_profile_isolated_unsupported"
+        || result.reason === "windows_platform_snapshot_required"
+        || (result.hint && result.hint === windowsFailureHint(result.reason)));
+      const shouldResume = !platformBlocked && policy && policy.resume === "if-desired"
         && !(primaryError && (primaryError.reason === "profile_changed"
           || primaryError.reason === "transport_inspection_failed"))
         && intent.desiredConnected === true
@@ -335,7 +361,7 @@ function registerRemoteSshIpc(options = {}) {
         && !targetDrift;
       const disconnectedDuringOperation = intent.desiredConnected === false
         && intent.intentGeneration !== intentAtAdmission.intentGeneration;
-      if (!shouldResume && disconnectedDuringOperation
+      if (!platformBlocked && !shouldResume && disconnectedDuringOperation
         && policy && policy.stopMonitorWhenDisconnected === true
         && latest && latest.autoStartCodexMonitor === true && latest.remoteHome) {
         let monitorProfile = null;
@@ -541,9 +567,27 @@ function registerRemoteSshIpc(options = {}) {
   // ── Status / list ──
 
   handle("remoteSsh:list-statuses", async () => {
+    const profiles = listProfiles(settingsController);
     if (transportCoordinator
       && typeof transportCoordinator.refreshProfileInspections === "function") {
-      await transportCoordinator.refreshProfileInspections(listProfiles(settingsController));
+      await transportCoordinator.refreshProfileInspections(profiles);
+    }
+    // Read the identity only when this machine's prefs show remote authority
+    // (deploy, isolation or identity-rotation state). Creating it just to
+    // render the page would make opening Settings wait on the OS keyring (a
+    // locked KWallet blocks the main process for ~50s) and, on timeout, store
+    // it as plaintext for good. This is local evidence only (clone recovery
+    // and isolation switches clear it), so it gates this passive read and
+    // nothing else: connect, deploy and cleanup verify the binding themselves.
+    // Re-read prefs here because a deploy can persist authority while the
+    // transport inspection is pending.
+    if (!hasPersistedRemoteAuthority(listProfiles(settingsController))) {
+      return {
+        status: "ok",
+        statuses: remoteSshRuntime.listStatuses(),
+        profileIsolationAvailable: enableProfileIsolation,
+        bindingSecurity: null,
+      };
     }
     let identity = null;
     try {
@@ -580,6 +624,28 @@ function registerRemoteSshIpc(options = {}) {
   });
 
   // ── Connect / Disconnect ──
+
+  // Why this profile cannot connect, judged from local prefs alone; null when
+  // nothing local rules it out. Never touches the installation identity.
+  function localConnectBlocker(profile) {
+    if (profile.runtimeMode === "profile-isolated" && !enableProfileIsolation) {
+      return new Error(
+        "Profile-isolated runtime is gated until the real SSH and CLI validation matrix is complete."
+      );
+    }
+    if (profile.runtimeMode === "profile-isolated" && profile.isolatedActive !== true) {
+      return new Error(
+        "This isolated runtime is not active yet. Run every applicable CLI through its wrapper, then Deploy / Repair Hooks again."
+      );
+    }
+    const readiness = checkSecureConnectReadiness(profile);
+    if (readiness.ok) return null;
+    const err = new Error(readiness.message);
+    err.reason = readiness.reason;
+    err.hint = readiness.hint;
+    err.detail = readiness.detail;
+    return err;
+  }
 
   // Shared connect path: start the tunnel and, if opted in, the codex monitor.
   // Used by both the manual `remoteSsh:connect` IPC handler and the
@@ -631,25 +697,9 @@ function registerRemoteSshIpc(options = {}) {
       throw err;
     }
     profile = currentProfile;
-    if (profile.runtimeMode === "profile-isolated" && !enableProfileIsolation) {
-      throw new Error(
-        "Profile-isolated runtime is gated until the real SSH and CLI validation matrix is complete."
-      );
-    }
-    if (profile.runtimeMode === "profile-isolated" && profile.isolatedActive !== true) {
-      throw new Error(
-        "This isolated runtime is not active yet. Run every applicable CLI through its wrapper, then Deploy / Repair Hooks again."
-      );
-    }
+    const blocked = localConnectBlocker(profile);
+    if (blocked) throw blocked;
     const runtimeProfile = { ...profile, installId: binding.installId };
-    const readiness = checkSecureConnectReadiness(runtimeProfile);
-    if (!readiness.ok) {
-      const err = new Error(readiness.message);
-      err.reason = readiness.reason;
-      err.hint = readiness.hint;
-      err.detail = readiness.detail;
-      throw err;
-    }
     if (!transportCoordinator) {
       if (!profileActionIsCurrent(profile.id, connectActionGeneration)) {
         const err = new Error("Remote SSH Connect was superseded by a newer profile action");
@@ -1048,6 +1098,12 @@ function registerRemoteSshIpc(options = {}) {
           ...target,
           id: profile.id,
           autoStartCodexMonitor: profile.autoStartCodexMonitor === true,
+          // managedDeployTargets only carries ownership fields, but Windows
+          // cleanup re-probes the remote Node and must compare it against the
+          // node detector recorded on the owning profile.
+          detectedRemoteNodeBin: profile.detectedRemoteNodeBin,
+          detectedRemoteNodeVersion: profile.detectedRemoteNodeVersion,
+          detectedRemoteNodeSource: profile.detectedRemoteNodeSource,
         };
         if (!cleanupProfile.installId
           || cleanupProfile.installId !== binding.installId
@@ -1191,6 +1247,9 @@ function registerRemoteSshIpc(options = {}) {
     }
     const profile = findProfile(settingsController, id);
     if (!profile) return { status: "error", message: "profile not found" };
+    if (profile.remotePlatform === "win32" && runtimeMode === "profile-isolated") {
+      return { status: "error", reason: "windows_profile_isolated_unsupported", hint: windowsFailureHint("windows_profile_isolated_unsupported") };
+    }
     if (!profile.runtimeModeTxn
       && (profile.runtimeMode || "account-default") === runtimeMode) {
       return { status: "ok", noop: true };
@@ -1438,6 +1497,12 @@ function registerRemoteSshIpc(options = {}) {
         message: "Profile-isolated runtime is gated until the real SSH and CLI validation matrix is complete.",
       };
     }
+    const verification = verifyLocalHookFiles({ hooksDir, isPackaged });
+    if (!verification.ok) {
+      const message = redactTransportDiagnostic(verification.message, profile);
+      remoteSshRuntime.emit("progress", { profileId: profile.id, step: verification.step, status: "fail", message, hint: null });
+      return { status: "error", step: verification.step, message, reason: verification.reason, hint: null };
+    }
     destructiveProfileOperations.set(id, "deploy");
     try {
       return await withManagedTransport(
@@ -1450,13 +1515,57 @@ function registerRemoteSshIpc(options = {}) {
         },
         async ({ profile, runtime, inspection, transportContext }) => {
       if (transportContext) transportContext.assertActive();
+      const targetBeforeProbe = localTargetFingerprint(profile);
+      const deployTargetBeforeProbe = deployTargetFingerprint(profile);
+      const platformSnapshot = await probeRemotePlatformFn({ profile, spawn, buildSshArgs, runtime });
+      if (transportContext) transportContext.assertActive();
+      const currentTarget = findProfile(settingsController, profile.id);
+      if (!currentTarget
+        || localTargetFingerprint(currentTarget) !== targetBeforeProbe
+        || deployTargetDrift(deployTargetBeforeProbe, deployTargetFingerprint(currentTarget))) {
+        return { status: "error", reason: "profile_changed", message: "SSH target changed during platform discovery; retry deployment." };
+      }
+      const platformFailure = !platformSnapshot.ok ? { ...platformSnapshot } : null;
+      if (platformFailure && !platformFailure.hint && shouldSuggestGatewayMode(
+        profile, platformFailure.step, platformFailure.stderr || platformFailure.message, platformFailure.code,
+      )) {
+        platformFailure.helpHint = "remoteSshGatewayHelp";
+      }
+      if (platformFailure) {
+        runtime.emit("progress", {
+          profileId: profile.id, step: platformFailure.step, status: "fail",
+          message: platformFailure.message, hint: platformFailure.hint, helpHint: platformFailure.helpHint,
+        });
+        return { ...platformFailure, status: "error" };
+      }
+      if (profile.tunnelMode === "stdio"
+        && (inspection.mode === "serialized" || platformSnapshot.remotePlatform === "win32")) {
+        const failure = {
+          status: "error",
+          reason: "stdio_unsupported",
+          hint: "remoteSshErrGatewayUnsupported",
+          message: "Jump host mode requires a POSIX remote and parallel SSH sessions. Choose Automatic for Codespaces, forced single-session transports, or Windows remotes.",
+        };
+        runtime.emit("progress", {
+          profileId: profile.id, step: "remote-shell", status: "fail",
+          message: failure.message, hint: failure.hint,
+        });
+        return failure;
+      }
       const begin = await settingsController.applyCommand("remoteSsh.beginIdentityRotation", {
         id: profile.id,
+        remotePlatform: platformSnapshot.remotePlatform,
+        expectedTarget: { ...profile },
       });
       if (transportContext) transportContext.assertActive();
       if (!begin || begin.status !== "ok") {
+        const hint = begin && begin.reason === "identity_txn_platform_mismatch"
+          ? windowsFailureHint(begin.reason) : null;
+        if (hint) runtime.emit("progress", { profileId: profile.id, step: "identity", status: "fail", message: begin.message, hint });
         return {
+          ...(hint ? { hint } : {}),
           status: "error",
+          ...(begin && begin.reason ? { reason: begin.reason } : {}),
           message: (begin && begin.message) || "could not start secure identity transaction",
         };
       }
@@ -1464,8 +1573,13 @@ function registerRemoteSshIpc(options = {}) {
       if (!deployProfile || !deployProfile.identityTxn) {
         return { status: "error", message: "secure identity transaction was not persisted" };
       }
+      if (localTargetFingerprint(deployProfile) !== targetBeforeProbe
+        || deployTargetDrift(deployTargetBeforeProbe, deployTargetFingerprint(deployProfile))) {
+        return { status: "error", reason: "profile_changed", message: "SSH target changed before deployment; retry deployment." };
+      }
       const result = await deployFn({
         profile: deployProfile,
+        platformSnapshot,
         installId: profile.installId,
         identityTxn: deployProfile.identityTxn,
         legacyMigrationConfirmed,
@@ -1510,15 +1624,8 @@ function registerRemoteSshIpc(options = {}) {
         // (remote-ssh-profile.js), or profiles using the missing field
         // false-positive as drifted on every deploy.
         const expectedTarget = {
-          host: profile.host,
-          port: profile.port,
-          identityFile: profile.identityFile,
-          remoteForwardPort: profile.remoteForwardPort,
-          hostPrefix: profile.hostPrefix,
-          chainStatusline: profile.chainStatusline,
-          runtimeMode: profile.runtimeMode,
-          runtimeKey: profile.runtimeKey,
-          layoutVersion: profile.layoutVersion,
+          ...deployTargetFingerprint(profile),
+          dshInstalled: result.dshBridgeInstalled === true,
         };
         let stampWarning = null;
         try {
@@ -1527,6 +1634,7 @@ function registerRemoteSshIpc(options = {}) {
             deployedAt: Date.now(),
             expectedTarget,
             remoteNode: result.remoteNode,
+            remotePlatform: platformSnapshot.remotePlatform,
             installId: profile.installId,
             remoteHome: result.layout && result.layout.remoteHome,
             isolation: result.isolation,
@@ -1577,26 +1685,32 @@ function registerRemoteSshIpc(options = {}) {
         // the local flag is logged, not fatal: the remote side is already
         // verified and the user can still toggle Hermes in Settings.
         if (result.hermes && (result.hermes.status === "ok" || result.hermes.status === "warning")) {
-          let localEnable = null;
-          try {
-            localEnable = await settingsController.applyCommand("setAgentFlag", {
-              agentId: "hermes",
-              flag: "enabled",
-              value: true,
-            });
-          } catch (err) {
-            localEnable = { status: "error", message: (err && err.message) || "setAgentFlag threw" };
-          }
-          if (transportContext) transportContext.assertActive();
-          if (!localEnable || localEnable.status !== "ok") {
-            log(
-              "remote-ssh: Hermes deployed remotely but could not be enabled locally:",
-              (localEnable && localEnable.message) || "setAgentFlag returned non-ok",
-            );
-          }
+          await enableDeployedAgent("hermes", "Hermes", transportContext);
+        }
+        if (result.codebuddy && result.codebuddy.status === "ok") {
+          // CodeBuddy is off by default on a fresh desktop install. A
+          // remote-only user would otherwise lose every remote event at the
+          // local gate, so open it the same way Hermes does. Never touch
+          // integrationInstalled: nothing was installed on this machine.
+          await enableDeployedAgent("codebuddy", "CodeBuddy", transportContext);
+        }
+        if (result.dshBridgeInstalled === true) {
+          // Same Settings → Agents path as Hermes: open the local gate so the
+          // remote bridge's state and approvals are accepted. Never touch
+          // integrationInstalled.
+          await enableDeployedAgent("deepseek-harness", "DSH", transportContext);
         }
         refreshRuntimeProfile(profile.id);
-        return { status: "ok", hermes: result.hermes || null, ...(stampWarning || {}) };
+        return {
+          status: "ok",
+          codexHooksInstalled: result.codexHooksInstalled === true,
+          hermes: result.hermes || null,
+          codebuddy: result.codebuddy || null,
+          dshBridgeInstalled: result.dshBridgeInstalled === true,
+          dshRestartRequired: result.dshRestartRequired === true,
+          ...(result.dshDiscoveryWarning ? { dshDiscoveryWarning: result.dshDiscoveryWarning } : {}),
+          ...(stampWarning || {}),
+        };
       }
       return {
         status: "error",
@@ -1604,6 +1718,7 @@ function registerRemoteSshIpc(options = {}) {
         step: result.step,
         reason: result.reason || null,
         hint: result.hint || null,
+        ...(result.helpHint ? { helpHint: result.helpHint } : {}),
       };
         },
       );
@@ -1613,6 +1728,7 @@ function registerRemoteSshIpc(options = {}) {
         ...(err && (err.reason || err.code) ? { reason: err.reason || err.code } : {}),
         ...(err && err.recoveryCode ? { recoveryCode: err.recoveryCode } : {}),
         ...(err && err.resumeWarning ? { resumeWarning: err.resumeWarning } : {}),
+        ...(err && err.hint ? { hint: err.hint } : {}),
         message: (err && err.message) || "deploy threw",
       };
     } finally {
@@ -1798,6 +1914,19 @@ function registerRemoteSshIpc(options = {}) {
     const initialLaunchProfiles = list.filter((profile) => profile && profile.connectOnLaunch === true);
     const started = [];
     if (!initialLaunchProfiles.length) return started;
+    // Loading the identity can wait on the OS keyring (a locked KWallet blocks
+    // the main process for ~50s) and, on timeout, store it as plaintext for
+    // good. Skip it when no flagged profile could connect anyway, e.g. none has
+    // been deployed. The flags stay set, so the next launch tries again. If any
+    // profile might connect, every flagged one still goes through
+    // connectProfile below, which checks again after the identity is loaded.
+    const blockers = initialLaunchProfiles.map((profile) => localConnectBlocker(profile));
+    if (blockers.every(Boolean)) {
+      blockers.forEach((err, index) => {
+        log("connect-on-launch failed for", initialLaunchProfiles[index].id, err.message);
+      });
+      return started;
+    }
     try {
       // One preflight per startup prevents several configured profiles from
       // presenting the same Keychain prompt repeatedly after a denial.
